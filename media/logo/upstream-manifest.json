@@ -1,0 +1,43 @@
+{
+  "name": "PEPE RUN logo",
+  "downloadUrl": "./pepe-run-logo.png",
+  "urlScope": "repository-relative to artifacts/",
+  "production": {
+    "path": "artifacts/pepe-run-logo.png",
+    "format": "PNG",
+    "width": 512,
+    "height": 512,
+    "mode": "RGB",
+    "opaque": true,
+    "sha256": "549834b7cc87d485681e3104c3ccbe526e8beac962a04f52096ce2ea092224a5"
+  },
+  "editableMaster": {
+    "path": "artifacts/pepe-run-logo.svg",
+    "format": "SVG",
+    "viewBox": "0 0 128 128",
+    "sha256": "c30dc4cacd30f29d857e5408dc0e59ea875dce92aec6b3c9538333b6792441e3"
+  },
+  "cropPreview": {
+    "path": "artifacts/pepe-run-preview-32.png",
+    "format": "PNG",
+    "width": 32,
+    "height": 32,
+    "mode": "RGBA",
+    "circular": true,
+    "sha256": "efd55de2e3b503f243d974814367a412a945c9a4347ae9b2ee5f0059b14125fe"
+  },
+  "provenance": {
+    "referenceUrl": "https://raw.githubusercontent.com/identity-md-launches/goal-3502-build-audit-deploy-pepe/c37a47850e3f6605a39c8b6259248c9424a4e47a/media/logo/logo.png",
+    "referenceSha256": "26825c2537fcc83a682f7f5ce7b90a70d9704c5951162e03c524104e6859fa74",
+    "generationOutput": "media/source/model-concept.png",
+    "generationTool": "OpenAI image generation",
+    "processing": "Limited-palette 128px pixel grid; editable SVG trace; 4x nearest-neighbor PNG export"
+  },
+  "visualReview": {
+    "checkedAtActual512pxAnd32px": true,
+    "eyesGrinAndSpeedMarksReadableAt32px": true,
+    "unmetVisualRequirements": [],
+    "nextReview": "Owner or art-director approval before public brand use"
+  },
+  "rightsLimitations": "No separate license granted. Reference rights unverified. Image generation terms may apply. No clearance asserted for the Pepe name or character association."
+}
