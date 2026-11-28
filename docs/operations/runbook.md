@@ -2,20 +2,21 @@
 
 ## Start, check, restore
 
-Use Node >=22.13. Run `node docs/operations/check.mjs`, then `npm test` and the
-landed component checks, followed by `npm run site`. Start free practice with
-`npm run serve`; production serves the generated `dist/` over HTTPS. Paid
-composition starts in observer mode and only receives `broadcast: true` after
-the release gate is independently signed. Keep logs, manifests, receipts,
+Use Node >=22.13. Run `node docs/operations/check.mjs` and the aggregate lanes
+in the [README](../../README.md). Serve local practice with `npm run serve` and
+follow the [publication handoff](publication.md) for staging, cutover and rollback.
+Start the paid composition in observer mode. Provision signing/broadcast only
+after all [paid release prerequisites](release-gate.md#paid-play-evidence) clear. Keep logs, manifests, receipts,
 finality proofs, witness streams, RPC responses and approval hashes in the
 evidence store; do not log keys, seeds, bearer tokens or eligibility details.
 
 SQLite is single-writer: one process owns WAL writes, with bounded queues and
 transactional outbox/idempotency keys. Daily encrypted backup plus a weekly
-restore drill must record backup hash, schema version, LSN, restore duration and
-row-count/digest comparison. Restore to an isolated database, fence the old
-writer, reconcile finalized chain facts, then resume. Never repair by deleting
-unsettled rows or replaying a player reconnect.
+restore drill must record backup hash, schema version, WAL checkpoint state,
+last indexed finalized block number/hash, restore duration and row-count/digest
+comparison. Restore to an isolated database, fence the old writer, reconcile
+finalized chain facts, then resume. Never repair by deleting unsettled rows or
+replaying a player reconnect.
 
 ## Capacity, alerts and finality
 
