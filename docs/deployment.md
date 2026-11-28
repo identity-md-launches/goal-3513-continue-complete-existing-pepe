@@ -15,7 +15,7 @@
 | `script/deploy.mjs` | `plan`, `initcode`, `ctor-args`, `verify-onchain` (read-only) |
 | `script/rehearse.mjs` | `fork`, `sepolia`, `steps`. Each run reports exactly one status: `passed`, `failed`, `skipped`, `error`, `receipts-unverified` or `verified` |
 | `script/receipts.mjs` | Verifies the creation transactions and purchase, score, settlement and rollover events against the supplied receipts |
-| `script/check.mjs` | Tests the schema, guards and encoding, and checks that the artifacts match a fresh build (solc and `forge build`) |
+| `script/check.mjs` | Tests the schema, guards and encoding. It always checks offline that the committed artifacts, the standard-JSON input and the manifest were built from the current sources, settings and rules hash. When the pinned solc can be found (`$SOLC`, `.cache/solc`, `~/.svm`, `PATH`) or downloaded with its sha256 pin, it also compares them byte for byte with a fresh build and with `forge build`. If no compiler is available, it prints `NOT RUN fresh-compile comparison` rather than claiming a pass. Before any deployment, operators must run it with `SOLC=/path/to/solc-0.8.26` |
 
 Rules hash: `0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338` (`peperun-physics/2`). The check recomputes it from the source files.
 

@@ -69,7 +69,15 @@ function solcSha(p) { return '0x' + createHash('sha256').update(readFileSync(p))
 /** Finds the pinned solc: $SOLC, then a cached download, then (opt-in) downloads with sha256 pin. */
 export function findSolc({ download = true } = {}) {
   const cached = rel('.cache/solc/solc-0.8.26');
-  const candidates = [process.env.SOLC, cached].filter(Boolean);
+  const home = process.env.HOME || '';
+  // Every candidate is accepted only if `--version` reports the exact pinned long version.
+  const candidates = [
+    process.env.SOLC, cached,
+    home && path.join(home, '.svm', SOLC.version, `solc-${SOLC.version}`),
+    home && path.join(home, '.foundry', 'svm', SOLC.version, `solc-${SOLC.version}`),
+    home && path.join(home, '.solc-select', 'artifacts', `solc-${SOLC.version}`, `solc-${SOLC.version}`),
+    ...String(process.env.PATH || '').split(path.delimiter).filter(Boolean).flatMap((d) => [path.join(d, `solc-${SOLC.version}`), path.join(d, 'solc')]),
+  ].filter(Boolean);
   for (const c of candidates) {
     if (!existsSync(c)) continue;
     const r = spawnSync(c, ['--version'], { encoding: 'utf8' });
@@ -77,7 +85,7 @@ export function findSolc({ download = true } = {}) {
   }
   if (!download || process.platform !== 'linux' || process.arch !== 'x64') return null;
   mkdirSync(path.dirname(cached), { recursive: true });
-  const r = spawnSync('curl', ['-sSfL', '--max-time', '120', '-o', cached + '.part', SOLC.linuxAmd64.url], { encoding: 'utf8' });
+  const r = spawnSync('curl', ['-sSfL', '--connect-timeout', '20', '--max-time', '180', '-o', cached + '.part', SOLC.linuxAmd64.url], { encoding: 'utf8' });
   if (r.status !== 0 || !existsSync(cached + '.part')) return null;
   if (solcSha(cached + '.part') !== SOLC.linuxAmd64.sha256) throw new Error('downloaded solc sha256 mismatch: refusing to use it');
   writeFileSync(cached, readFileSync(cached + '.part'));

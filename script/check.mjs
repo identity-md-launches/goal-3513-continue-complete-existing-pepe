@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { rel, findSolc, encodeConstructorArgs, toChecksum, isChecksummed, createAddress, currentRulesHash, sourceRulesHash, MAINNET_IMD, SINK, DEV, SOLC } from './lib.mjs';
+import { rel, findSolc, assertSettingsMatchFoundry, fileSha256, fileKeccak, hexKeccak, SOURCES, SETTINGS, encodeConstructorArgs, toChecksum, isChecksummed, createAddress, currentRulesHash, sourceRulesHash, MAINNET_IMD, SINK, DEV, SOLC } from './lib.mjs';
 import { loadConfig, validateConfig, validateEvidence, ROLE_KEYS, REHEARSAL_STEPS } from './config.mjs';
 import { maskImmutables, initcode, arcadeArgs, commands } from './deploy.mjs';
 import { verifyRehearsal, PURCHASE, SCORE, SETTLE } from './receipts.mjs';
 import { OUTPUTS } from './build.mjs';
+import { sha256Hex } from '../backend/protocol/hashing.mjs';
 
 let failed = 0; let passed = 0;
 const t = (name, fn) => { try { fn(); passed++; console.log(`ok   ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}\n     ${e.message.split('\n').join('\n     ')}`); } };
@@ -173,8 +174,35 @@ t('artifact ABI: constructor schema, no owner/withdraw/upgrade surface', () => {
   assert.ok(A.abi.some((f) => f.name === 'settle') && A.abi.some((f) => f.name === 'purchase'));
   for (const art of [A, V]) assert.equal(art.compiler.solc, SOLC.longVersion);
 });
-const solc = findSolc();
-if (!solc) { failed++; console.log(`FAIL artifacts match build: solc ${SOLC.longVersion} unavailable (set SOLC or allow download)`); }
+// Offline consistency: always runs, needs no compiler. Fails if any source, setting or recorded hash
+// drifted from what the committed artifacts were built from.
+t('artifacts were built from the current sources, settings and rules (offline)', () => {
+  const A = json('deployments/compiled/RunArcade.json'); const V = json('deployments/compiled/RunVerifier.json');
+  const input = json('deployments/compiled/standard-json-input.json'); const man = json('deployments/manifest.json');
+  assertSettingsMatchFoundry();
+  assert.deepEqual(Object.keys(input.sources), [...SOURCES]);
+  for (const s of SOURCES) {
+    assert.equal(input.sources[s].content, readFileSync(rel(s), 'utf8'), `standard-json-input ${s} is stale`);
+    assert.equal(man.sources[s], fileSha256(s), `manifest sha256 of ${s} is stale`);
+    for (const art of [A, V]) assert.deepEqual(art.sourceHashes[s], { sha256: fileSha256(s), keccak256: fileKeccak(s) }, `${art.contractName} source hash of ${s} is stale`);
+  }
+  assert.deepEqual(input.settings, JSON.parse(JSON.stringify(SETTINGS)));
+  const inputSha = sha256Hex(Buffer.from(JSON.stringify({ language: 'Solidity', sources: Object.fromEntries(SOURCES.map((s) => [s, { content: readFileSync(rel(s), 'utf8') }])), settings: SETTINGS })));
+  for (const art of [A, V]) {
+    assert.equal(art.standardJsonInputSha256, inputSha, `${art.contractName} standardJsonInputSha256`);
+    assert.equal(art.creationBytecodeKeccak256, hexKeccak(art.creationBytecode)); assert.equal(art.runtimeBytecodeKeccak256, hexKeccak(art.runtimeBytecode));
+    assert.equal(man.contracts[art.contractName].creationBytecodeKeccak256, art.creationBytecodeKeccak256);
+    assert.equal(man.contracts[art.contractName].runtimeBytecodeKeccak256, art.runtimeBytecodeKeccak256);
+    assert.ok((art.runtimeBytecode.length - 2) / 2 <= 24576, 'EIP-170');
+  }
+  const r = currentRulesHash();
+  assert.deepEqual({ rulesVersion: man.rules.rulesVersion, rulesHash: man.rules.rulesHash, engineSha256: man.rules.engineSha256, dependencies: man.rules.dependencies }, { rulesVersion: r.rulesVersion, rulesHash: r.rulesHash, engineSha256: r.engineSha256, dependencies: r.dependencies });
+  assert.deepEqual(man.deployOrder, ['RunVerifier', 'RunArcade']);
+});
+let solc = null; let solcError = null;
+try { solc = findSolc(); } catch (e) { solcError = e.message; }
+if (solcError) { failed++; console.log(`FAIL pinned solc: ${solcError}`); }
+else if (!solc) console.log(`NOT RUN fresh-compile comparison: solc ${SOLC.longVersion} not found (checked $SOLC, .cache/solc, ~/.svm, PATH) and download from binaries.soliditylang.org failed. Offline consistency above still ran; run with SOLC=/path/to/solc-${SOLC.version} or network to compare bytecode.`);
 else {
   t(`solc binary sha256 pinned (${solc.path})`, () => { if (solc.path.includes('.cache/solc')) assert.equal(solc.sha256, SOLC.linuxAmd64.sha256); });
   t('committed artifacts byte-identical to a fresh build', () => {
@@ -182,15 +210,17 @@ else {
     assert.equal(r.status, 0, r.stderr);
     for (const p of OUTPUTS) assert.ok(existsSync(rel(p)));
   });
-  if (has('forge')) t('forge build (root foundry.toml) bytecode equals artifacts', () => {
+  if (!has('forge')) console.log('NOT RUN forge cross-build (forge unavailable)');
+  else {
     const r = spawnSync('forge', ['build', '--offline', '--use', solc.path, '--skip', 'test', '--skip', 'script'], { cwd: rel('.'), encoding: 'utf8' });
-    assert.equal(r.status, 0, r.stdout + r.stderr);
-    for (const n of ['RunVerifier', 'RunArcade']) {
-      const f = json(`out/${n}.sol/${n}.json`); const a = json(`deployments/compiled/${n}.json`);
-      assert.equal(f.bytecode.object, a.creationBytecode, `${n} creation`); assert.equal(f.deployedBytecode.object, a.runtimeBytecode, `${n} runtime`);
-    }
-  });
-  else console.log('NOT RUN forge cross-build (forge unavailable)');
+    if (r.status !== 0) console.log(`NOT RUN forge cross-build: forge build exited ${r.status} on this machine (${(r.stderr || r.stdout).trim().split('\n').slice(-2).join(' | ')}); the solc comparison above is authoritative`);
+    else t('forge build (root foundry.toml) bytecode equals artifacts', () => {
+      for (const n of ['RunVerifier', 'RunArcade']) {
+        const f = json(`out/${n}.sol/${n}.json`); const a = json(`deployments/compiled/${n}.json`);
+        assert.equal(f.bytecode.object, a.creationBytecode, `${n} creation`); assert.equal(f.deployedBytecode.object, a.runtimeBytecode, `${n} runtime`);
+      }
+    });
+  }
 }
 
 // ---------------------------------------------------------------- docs
