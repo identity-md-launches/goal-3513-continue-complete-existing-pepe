@@ -1,0 +1,25 @@
+{
+  "pack": "media/obstacles",
+  "origin": "Original procedural pixel art for PEPE RUN. v1 sheet drawn by build_obstacles.py (imported trunk 6b08ee0eb30dd055faa189e243810913fa3e1680); v2 engine atlas drawn by generate.mjs, which reuses the v1 silhouette style (1 px #F4F1FF outline + 1 px #140826 ring), the v1 Lily Marsh palette, spike-glow, chevron, hazard-stripe and blinking-lamp motifs.",
+  "reuse": {
+    "obstacles.png": "byte-identical to the imported trunk (sha256 8855ff088822342de9e29a48f93ca9772f59f34386b16a976f6b61e09ade777b); legacy-v1.mjs is an exact Node port that reproduces every pixel",
+    "build_obstacles.py": "imported v1 generator, unchanged, kept for provenance (Python is not required by any check)"
+  },
+  "previousChild": {
+    "id": "3eff63b4-ac65-42a0-af2c-1e96d2124a99",
+    "state": "blocked",
+    "error": "node create_image: runtime_error",
+    "deliveredCommit": null,
+    "source": "as stated in the complete-e2 batch brief for target obstacles; nothing from that job was used, and its external image dependency was not retried"
+  },
+  "externalImageServices": false,
+  "aiGeneratedImages": false,
+  "thirdPartyAssets": false,
+  "rights": "Original work contributed to the PEPE RUN project, made only from code in this directory with the Node standard library; no third-party art, fonts, samples or image-generation services. No licence or IP clearance by the project owner has been recorded yet; that approval remains an owner/legal input before paid launch.",
+  "pixelsSha256": {
+    "obstacles-atlas.png": "43f59b6034a2578e40996c7b7568502c381c0eae3f82946faaef53434026cbf2",
+    "obstacles-preview.png": "d37948fba39a1f3c9fe6e1fde75044e43b47901bf7d1028d9641c49223b6fa08",
+    "obstacles.png": "9be54b32f097006cf882b1ab32f3f180c3309658cd8e421c3e542f80cac1e887"
+  },
+  "pixelsSha256Note": "sha256 of decoded RGBA8 pixels, row-major, so the record is independent of the zlib build that compressed the PNG"
+}
