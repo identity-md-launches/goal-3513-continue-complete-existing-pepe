@@ -17,6 +17,7 @@ before the week deadline and a finalized block; settlement is permissionless (bo
 | --- | --- |
 | `peperun-api` | https origin of `services/api` (empty = not connected). Add the same origin to the CSP `connect-src`. |
 | `peperun-deployment` | same-origin path of the deployment descriptor (`../deployments/chain-1.json`; all-null today → paid refused). |
+| `peperun-swap-policy` | same-origin path of the public swap policy JSON (schema below). Empty (the shipped value) = swap unavailable. |
 
 CSP (meta): `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'`.
 Serve with the equivalent HTTP header plus `frame-ancestors 'none'` (meta cannot carry it).
@@ -30,11 +31,12 @@ Serve with the equivalent HTTP header plus `frame-ancestors 'none'` (meta cannot
 | `catalog.mjs` | `SKINS`, `PERMANENT_SKINS` (20), `PRICES_IMD`, `DISCLOSURES`, `ownedView(inventory)` |
 | `week.mjs` | `weekOf`, `countdown`, `formatCountdown` (Sunday 20:00 UTC weeks, entries close 19:30) |
 | `config.mjs` | `readSiteConfig(doc)` |
-| `projections.mjs` | `createProjectionClient({base,fetch}).read(op, body)` |
+| `projections.mjs` | `createProjectionClient({base,fetch}).read(op, body)` → `{status, reason, data, asOf, snapshot}`, `epochParam(n)`, `envelopeOf` |
+| `panels.mjs` | `createLeaderboard(proj)` (load/more/view), `jackpotView`, `inventoryView`, `historyView`, `runsView`, `achievementsView`, `stateText` |
 | `share.mjs` | `shareText`, `share` |
 
 `storage.mjs` also exports `PracticeAchievements` (key `peperun.achievements.v1`) and `validRun`; every stored record is re-validated on load.
-Check: `node web/tests/app/check.mjs`.
+Check: `node web/tests/app/check.mjs`, `node web/tests/panels/check.mjs`.
 
 ## Files
 
@@ -140,3 +142,63 @@ mountApp and paid client against a contract double whose frames are validated by
 `backend/protocol/schemas.mjs`. Not covered: real browsers/devices, the real API/runtime/witness processes, real
 SIWE signatures and Ethereum transactions. Snapshot polling follows the API README (1 s default), so paid
 visual smoothness depends on a faster server-push or poll policy that the API does not yet define.
+
+## Connected data panels (browser-panels)
+
+All panels read `POST /v1/projections/*` (services/projections/api.mjs) through `createProjectionClient`.
+
+- **Epoch**: sent as a decimal string with no leading zeros (`epochParam`). A JSON number gets a 400 `INVALID_ARGUMENT`, so the transport never casts it.
+- **Leaderboard**: `{epoch, finality:'finalized', limit}`. More pages send `after: next` (`{distanceMeters, entryId}`) and the first page's `snapshot`.
+  - Rows are kept only if they are `mode:'paid'`, `finality:'finalized'` and `scoreReceiptState:'recorded'` (verified-only).
+  - Order is metres descending, then the lower entry ID. Entry IDs are compared as integers (`9` before `10`).
+  - A `CURSOR_STALE` reply restarts the list from the first page and says so.
+- **States**: every panel (leaderboard, jackpot, Hall of Fame, settlement history, indexed inventory, my paid entries, paid achievements) shows one of these states. Stale data is still shown, with its label. Every other state shows no data.
+
+| State | Meaning |
+| --- | --- |
+| `ok` | Current data. |
+| `stale` | `PROJECTION_BEHIND`, `INDEXER_STALE` or `PROJECTION_FAILED`. Data is shown, labelled "Stale as of block N". |
+| `reorged` | `status:'unavailable'` with reason `REORG_RECONCILIATION`. |
+| `unavailable` | The API's reason is shown. |
+| `error` | HTTP `{error:{code}}`. |
+| `unreachable` | The network request failed. |
+| `not-connected` | No `peperun-api`. Nothing is fetched. |
+
+- **Inventory**: Equip and ownership still come only from the finalized on-chain read. The indexed inventory line is for display only.
+- **Achievements**: practice awards are listed under "Practice (local only)" with the suffix `Practice (local, unverified, no reward)`. Paid awards come from the `achievements` projection with their evidence and finality. A practice unlock never marks a paid award.
+
+## Swap panel and public policy schema (for assembly)
+
+The flow is: policy → eligibility → amount/max-ETH/slippage/deadline → live quote (at a named block, valid 30 s / 2 blocks) → capped simulation (`eth_call` + `estimateGas`, value = slippage maximum) → explicit `confirm()` → wallet → receipt verification.
+
+- The receipt check requires an exact IMD output to the recipient, a single Swap on the pinned pool and a refund of the unused ETH.
+- An account or chain change cancels the quote. Late results are dropped, and the swap client refuses the old wallet generation.
+- No policy ships (`peperun-swap-policy` is empty). Without a valid published policy the swap is unavailable and nothing is quoted.
+
+The policy is published as a same-origin JSON file. It holds **public data only**: unknown keys (secrets, prices, quotes) are refused.
+
+```json
+{
+  "schema": "peperun-swap-policy/1",
+  "chainId": 1,
+  "enabled": true,
+  "approvalRef": "<legal/eligibility approval id, [A-Za-z0-9._:/-]{3,128}>",
+  "eligibility": { "endpoint": "/v1/<path on the peperun-api origin>" },
+  "route": { "poolId": "…", "poolManager": "…", "stateView": "…", "quoter": "…", "router": "…", "imd": "…" },
+  "limits": { "maxSlippageBps": 1-500, "maxDeadlineS": 60-1200, "maxAmountOutImd": "<decimal>" },
+  "build": { "commit": "<40 hex>" }
+}
+```
+
+- **`route`**: must equal `ROUTE_BINDING` (web/js/swap/policy.mjs, built from route.mjs pins), otherwise you get `SWAP_ROUTE_MISMATCH`. Assembly copies it from its validated build. The pins and code hashes in route.mjs are unchanged.
+- **`limits`**: optional, and can only tighten the client limits.
+- **`build`**: optional and informational.
+- **Eligibility**: `POST {wallet}` with `credentials:'omit'` must answer `{"eligible": true|false}`.
+  - Without `peperun-api` the check is missing (`ELIGIBILITY_CHECK_MISSING`).
+  - No eligibility service or approval exists in this repository; the operator must provide both.
+
+Check: `node web/tests/panels/check.mjs`.
+- It mounts the real projection routes with scripted read models, plus the real SQLite `Projections` on the FakeChain indexer for the epoch contract.
+- It drives the real swap client and wallet session against a scripted chain-1 provider.
+- It also re-runs the app, session and swap suites.
+- These are fixtures. It does not exercise a live wallet, a mainnet fork or Sepolia.

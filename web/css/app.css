@@ -16,3 +16,7 @@ h3 { font-size: 13px; color: var(--gold); margin: 12px 0 4px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0s !important; animation-iteration-count: 1 !important; transition: none !important; scroll-behavior: auto !important; }
 }
+.swap-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .25rem; margin: .5rem 0; max-width: 28rem; }
+.swap-form input { font: inherit; padding: .35rem .5rem; background: #0b140b; color: inherit; border: 1px solid #3c6b33; border-radius: 4px; }
+.swap-form input:focus-visible { outline: 2px solid #f5d142; outline-offset: 1px; }
+#swap-quote-view[data-state="stale"], [data-state="stale"] { color: #f5d142; }

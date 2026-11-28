@@ -7,6 +7,8 @@
   <!-- Operator settings. Empty = not connected. peperun-api: https origin of services/api (also add it to connect-src above). -->
   <meta name="peperun-api" content="">
   <meta name="peperun-deployment" content="../deployments/chain-1.json">
+  <!-- peperun-swap-policy: same-origin JSON path of the public swap policy (schema in web/README.md). Empty = swap unavailable. -->
+  <meta name="peperun-swap-policy" content="">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#050805">
   <meta name="description" content="PEPE RUN — RUN. SURVIVE. WIN. Free practice of the 2D Pepe endless runner.">
@@ -72,7 +74,11 @@
     <section class="panel" aria-labelledby="ach-title">
       <h2 id="ach-title">Achievements &amp; profile</h2>
       <p class="note">Practice achievements are local to this browser, unverified, and give no reward.</p>
+      <h3>Practice (local only)</h3>
       <ul id="achievements" class="list"></ul>
+      <h3>Paid (verified runs)</h3>
+      <p id="ach-paid-state" class="note">Not connected</p>
+      <ul id="ach-paid" class="list"></ul>
       <p id="profile-best" class="note"></p>
       <button id="share" class="chip" type="button">Share my best</button>
     </section>
@@ -114,6 +120,7 @@
       <p id="disc-skins" class="note"></p>
       <p id="inv-source" class="note"></p>
       <p id="royal-state" class="note"></p>
+      <p id="inv-indexed" class="note">Indexed inventory: Not connected</p>
       <p><span id="equipped" class="note">Equipped: Classic</span> <button id="equip-classic" class="chip" type="button">Equip Classic</button></p>
       <ul id="shop" class="list shop"></ul>
     </section>
@@ -123,16 +130,41 @@
       <p class="note">Only replay-verified, doubly attested scores recorded in finalized blocks. Practice never appears here.</p>
       <ol id="verified" class="ranking"></ol>
       <p id="verified-empty" class="note">Not connected</p>
+      <button id="verified-more" class="chip" type="button" hidden>Show more verified scores</button>
       <h3>Hall of Fame</h3>
       <ol id="hof" class="ranking"></ol>
       <p id="hof-empty" class="note">Not connected</p>
+      <h3>Weekly settlement history</h3>
+      <ol id="history" class="ranking"></ol>
+      <p id="history-state" class="note">Not connected</p>
+      <h3>My paid entries</h3>
+      <ol id="runs" class="ranking"></ol>
+      <p id="runs-state" class="note">Not connected</p>
     </section>
 
     <section class="panel" aria-labelledby="swap-title">
       <h2 id="swap-title">Get IMD (swap)</h2>
       <p id="swap-state" class="note">Swap: Not connected</p>
       <p id="disc-swap" class="note"></p>
+      <p id="swap-policy" class="note">Swap policy: not published</p>
       <button id="swap-check" class="chip" type="button">Check swap status</button>
+      <div class="swap-form">
+        <label for="swap-amount">IMD to receive (exact)</label>
+        <input id="swap-amount" name="swap-amount" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 10">
+        <label for="swap-max-eth">Maximum ETH you will spend (hard cap)</label>
+        <input id="swap-max-eth" name="swap-max-eth" type="text" inputmode="decimal" autocomplete="off">
+        <label for="swap-slippage">Slippage (basis points, 1–500)</label>
+        <input id="swap-slippage" name="swap-slippage" type="number" min="1" max="500" step="1" value="50">
+        <label for="swap-deadline">Deadline (seconds, 60–1200)</label>
+        <input id="swap-deadline" name="swap-deadline" type="number" min="60" max="1200" step="1" value="300">
+      </div>
+      <div class="row">
+        <button id="swap-quote" class="chip" type="button" disabled>Get live quote</button>
+        <button id="swap-exec" class="cta" type="button" disabled>Simulate, confirm and swap</button>
+      </div>
+      <p id="swap-quote-view" class="note" role="status" aria-live="polite"></p>
+      <p id="swap-step" class="note" role="status" aria-live="polite"></p>
+      <p id="swap-result" class="note"></p>
     </section>
   </main>
 

@@ -7,7 +7,8 @@
 import { createProviderRegistry, createWalletSession, createApiClient, loadDeploymentConfig, paidReadiness,
   createPurchaseFlow, createPaidRunClient } from '../chain/index.mjs';
 import { createReader, contractReads } from '../chain/contract.mjs';
-import { createSwapClient, SWAP_DISCLOSURE } from '../swap/index.mjs';
+import { createSwapClient, SWAP_DISCLOSURE, loadSwapPolicy, parseUnits, formatUnits, LIMITS } from '../swap/index.mjs';
+import { createLeaderboard, jackpotView, inventoryView, historyView, runsView, achievementsView } from './panels.mjs';
 import { ACHIEVEMENTS } from '../../../shared/achievements/index.mjs';
 import { readSiteConfig } from './config.mjs';
 import { createProjectionClient } from './projections.mjs';
@@ -18,7 +19,6 @@ import { shareText, share } from './share.mjs';
 
 export const NOT_CONNECTED = 'Not connected';
 const short = (a) => (typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a) ? a.slice(0, 6) + '…' + a.slice(-4) : '—');
-const fmtImd = (wei, unit) => { try { const u = BigInt(unit); const v = BigInt(wei); return (v / u).toString() + '.' + ((v % u) * 100n / u).toString().padStart(2, '0') + ' IMD'; } catch { return NOT_CONNECTED; } };
 
 export function mountApp({ doc = globalThis.document, win = globalThis.window, fetch = globalThis.fetch, nav = globalThis.navigator,
   records, achievements, session, now = () => Date.now(), play = null, WebSocket = win?.WebSocket,
@@ -31,6 +31,7 @@ export function mountApp({ doc = globalThis.document, win = globalThis.window, f
   const proj = createProjectionClient({ base: cfg.apiBase, fetch });
   const live = $('app-live');
   const say = (msg) => { if (live && live.textContent !== msg) live.textContent = msg; };
+  let mounted = false; // per-wallet panels and swap state exist only after the whole mount ran
   const st = { wallet: null, readiness: null, deployment: null, inventory: null, gate: null, busy: false, paid: null, epoch: 0, claims: [] };
   // epoch increments whenever the wallet identity becomes invalid; every async continuation compares it.
   const sameAccount = (a, b) => typeof a === 'string' && typeof b === 'string' && a.toLowerCase() === b.toLowerCase();
@@ -48,6 +49,7 @@ export function mountApp({ doc = globalThis.document, win = globalThis.window, f
         play.invalidate(!s.account ? 'WALLET_DISCONNECTED' : s.status === 'wrong-chain' ? 'WRONG_CHAIN' : 'ACCOUNT_CHANGED');
       }
       renderShop();
+      if (mounted) { cancelSwap(prev && prev.status === 'connected' ? 'ACCOUNT_CHANGED' : null); loadWalletPanels().catch(() => {}); }
     }
     refreshGate();
   }
@@ -217,43 +219,147 @@ export function mountApp({ doc = globalThis.document, win = globalThis.window, f
   }
   tick(); const timer = win.setInterval ? win.setInterval(tick, 1000) : null;
 
+  const board = createLeaderboard(proj, { limit: 10 });
+  let jackpotUnit;
+  function fill(id, lines) { const el = $(id); if (el) el.replaceChildren(...lines.map((t) => { const li = doc.createElement('li'); li.textContent = t; return li; })); }
+  function text(id, t) { const el = $(id); if (el) el.textContent = t; }
+  function renderBoard(v) {
+    fill('verified', v.lines.slice(0, 50)); text('verified-empty', v.text);
+    const more = $('verified-more'); if (more) more.hidden = !v.hasMore;
+    $('verified')?.setAttribute?.('data-state', v.state);
+  }
   async function loadBoards() {
     const ep = (() => { try { return countdown(Math.floor(now() / 1000)).epoch; } catch { return 0; } })();
-    const [jp, lb, hof] = await Promise.all([proj.read('jackpot'), proj.read('leaderboard', { epoch: ep, finality: 'finalized', limit: 10 }), proj.read('hallOfFame', { limit: 10 })]);
-    const unit = jp.data?.tokenUnit;
-    $('jackpot').textContent = jp.status === 'ok' && jp.data?.currentWeek?.pot !== undefined ? 'Pot: ' + fmtImd(jp.data.currentWeek.pot, unit) : 'Jackpot: ' + (jp.status === 'not-connected' ? NOT_CONNECTED : 'unavailable');
-    list('verified', lb, (r) => `#${r.entryId} ${short(r.wallet)} · ${r.distanceMeters} m${r.royal ? ' · Royal' : ''} · ${r.finality}`);
-    list('hof', hof, (r) => `Week ${r.epoch} · ${short(r.winner || r.wallet)} · ${r.distanceMeters ?? '—'} m`);
+    const [jp, lbv, hof, hist] = await Promise.all([proj.read('jackpot'), board.load(ep), proj.read('hallOfFame', { limit: 10 }), proj.read('history', { limit: 10 })]);
+    jackpotUnit = (jp.status === 'ok' || jp.status === 'stale') ? jp.data?.tokenUnit : undefined;
+    text('jackpot', jackpotView(jp).text);
+    renderBoard(lbv);
+    const h = historyView(hof, jackpotUnit); fill('hof', h.lines.slice(0, 20)); text('hof-empty', h.text === 'No settled weeks yet.' ? 'No finalized entries yet.' : h.text);
+    const hs = historyView(hist, jackpotUnit); fill('history', hs.lines); text('history-state', hs.text);
   }
-  function list(id, res, fmt) {
-    const items = res.status === 'ok' && Array.isArray(res.data?.items) ? res.data.items.slice(0, 20) : [];
-    $(id).replaceChildren(...items.map((r) => { const li = doc.createElement('li'); li.textContent = fmt(r); return li; }));
-    $(id + '-empty').textContent = res.status === 'ok' ? (items.length ? '' : 'No finalized entries yet.') : (res.status === 'not-connected' ? NOT_CONNECTED : 'Unavailable right now.');
+  $('verified-more')?.addEventListener('click', async () => { renderBoard(await board.more()); });
+  // Per-wallet panels (indexed inventory, paid run history, paid achievements). Late replies for another account are dropped.
+  let paidAch = null;
+  async function loadWalletPanels() {
+    const epoch = st.epoch, w = st.wallet;
+    if (!w || w.status !== 'connected' || !proj.connected) {
+      const nc = { status: 'not-connected' };
+      text('inv-indexed', inventoryView(nc).text); fill('runs', []); text('runs-state', runsView(nc).text); paidAch = null; renderAchievements(); return;
+    }
+    const wallet = w.account;
+    const [inv, runs, ach] = await Promise.all([proj.read('inventory', { wallet }), proj.read('entries', { wallet, limit: 20 }), proj.read('achievements', { wallet })]);
+    if (epoch !== st.epoch) return;
+    text('inv-indexed', inventoryView(inv).text);
+    const r = runsView(runs); fill('runs', r.lines); text('runs-state', r.text);
+    paidAch = ach; renderAchievements();
   }
 
   // ---------- achievements (practice = local only, reward none) + profile/share ----------
   function renderAchievements() {
-    const got = new Set(achievements ? achievements.unlocked : []);
-    $('achievements').replaceChildren(...ACHIEVEMENTS.map((a) => {
-      const li = doc.createElement('li'); li.className = got.has(a.id) ? 'got' : 'locked';
-      li.textContent = (got.has(a.id) ? '★ ' : '☆ ') + a.name + ' — ' + a.description; return li;
+    const v = achievementsView(ACHIEVEMENTS, achievements ? achievements.unlocked : [], paidAch || { status: 'not-connected' });
+    $('achievements').replaceChildren(...v.practice.map((a) => {
+      const li = doc.createElement('li'); li.className = a.unlocked ? 'got' : 'locked'; li.dataset.mode = 'practice'; li.textContent = a.text; return li;
     }));
+    fill('ach-paid', v.paid.map((a) => a.text)); text('ach-paid-state', v.text);
     $('profile-best').textContent = records ? 'Practice best: ' + Math.floor(records.best / 1000) + ' m (local, unverified)' : '';
   }
   $('share').addEventListener('click', async () => { say('Share: ' + await share(shareText({ mode: 'practice', distanceMm: records?.best || 0 }), nav)); });
 
-  // ---------- swap ----------
-  let swap = null;
+  // ---------- swap (policy -> eligibility -> live quote -> capped simulation -> explicit confirm -> receipt check) ----------
+  // No policy ships: without a published, valid policy the swap stays unavailable and no quote control is enabled.
+  const sw = { policy: null, client: null, quote: null, epoch: 0, busy: false, policyRun: null };
+  const policyOf = services.swapPolicy || (() => loadSwapPolicy({ url: cfg.swapPolicyUrl, apiBase: cfg.apiBase, fetch }));
+  const val = (id) => { const el = $(id); return el && typeof el.value === 'string' ? el.value.trim() : ''; };
+  function swapControls() {
+    const ready = !!sw.client && !sw.busy;
+    for (const id of ['swap-quote']) { const el = $(id); if (el) el.disabled = !ready; }
+    const ex = $('swap-exec'); if (ex) ex.disabled = !(ready && sw.quote && sw.client.quoteStatus(sw.quote) === 'live');
+  }
+  function renderQuote() {
+    const q = sw.quote, el = $('swap-quote-view');
+    if (!el) return;
+    if (!q || !sw.client) { el.textContent = ''; swapControls(); return; }
+    const live = sw.client.quoteStatus(q) === 'live';
+    const left = Math.max(0, Math.ceil((q.expiresAtMs - now()) / 1000));
+    el.textContent = (live ? 'Live quote' : 'Stale quote — request a new one') + ' at block ' + q.block.number + ': ' + formatUnits(q.amountOut) + ' IMD for '
+      + formatUnits(q.amountIn) + ' ETH (max ' + formatUnits(q.maxIn) + ' ETH at ' + q.slippageBps + ' bps; your cap ' + formatUnits(q.maxEth) + ' ETH; deadline '
+      + new Date(Number(q.deadline) * 1000).toISOString() + ')' + (live ? ' · expires in ' + left + ' s' : '');
+    el.dataset.state = live ? 'live' : 'stale';
+    swapControls();
+  }
+  function cancelSwap(reason) {
+    sw.epoch++; sw.client = null; sw.busy = false;
+    const had = !!sw.quote; sw.quote = null; renderQuote();
+    if (reason && had) text('swap-step', 'Swap cancelled: ' + reasonText(reason));
+    swapStatus();
+  }
   async function swapStatus() {
-    if (!wallet || st.wallet?.status !== 'connected') { $('swap-state').textContent = 'Swap: ' + NOT_CONNECTED; return; }
-    try { swap = createSwapClient({ wallet, policy: null }); const r = await swap.readiness(); $('swap-state').textContent = r.ok ? 'Swap ready.' : 'Swap unavailable: ' + (r.reasons || []).map(reasonText).join(' '); }
-    catch (e) { $('swap-state').textContent = 'Swap unavailable: ' + reasonText(e.code); }
+    const epoch = sw.epoch;
+    if (!sw.policyRun) sw.policyRun = Promise.resolve().then(policyOf).catch(() => ({ status: 'unreachable', reasons: ['SWAP_POLICY_UNREACHABLE'], policy: null, public: null }));
+    const pol = await sw.policyRun;
+    if (epoch !== sw.epoch) return;
+    sw.policy = pol;
+    text('swap-policy', pol.status === 'loaded' ? 'Swap policy ' + pol.public.approvalRef + (pol.public.enabled ? '' : ' (disabled)') + ' · max slippage ' + pol.public.limits.maxSlippageBps
+      + ' bps · max deadline ' + pol.public.limits.maxDeadlineS + ' s' : 'Swap policy: ' + (pol.reasons || ['SWAP_POLICY_MISSING']).map(reasonText).join(' '));
+    if (!wallet || st.wallet?.status !== 'connected') { sw.client = null; text('swap-state', 'Swap: ' + NOT_CONNECTED); swapControls(); return; }
+    try {
+      const client = createSwapClient({ wallet: services.swapWallet || wallet, policy: pol.policy, now, ...(services.swapClient || {}), onStep: (k, d) => { if (epoch === sw.epoch) text('swap-step', 'Swap: ' + k + (d?.hash ? ' ' + d.hash : '')); } });
+      const r = await client.readiness();
+      if (epoch !== sw.epoch) return;
+      sw.client = r.available ? client : null;
+      text('swap-state', r.available ? 'Swap ready (live quotes only; nothing is pre-filled).' : 'Swap unavailable: ' + [...new Set([...(pol.reasons || []), ...r.reasons])].map(reasonText).join(' '));
+    } catch (e) { if (epoch === sw.epoch) { sw.client = null; text('swap-state', 'Swap unavailable: ' + reasonText(e.code)); } }
+    swapControls();
+  }
+  async function swapQuote() {
+    if (!sw.client || sw.busy) return null;
+    const epoch = sw.epoch, lim = sw.policy?.public?.limits || LIMITS;
+    sw.busy = true; swapControls();
+    try {
+      if (!val('swap-max-eth')) throw Object.assign(new Error(), { code: 'MAX_ETH_REQUIRED' });
+      const amountOut = parseUnits(val('swap-amount'), 18);
+      let maxEth; try { maxEth = parseUnits(val('swap-max-eth'), 18); } catch { throw Object.assign(new Error(), { code: 'MAX_ETH_REQUIRED' }); }
+      const slippageBps = Number(val('swap-slippage') || LIMITS.defaultSlippageBps), deadlineS = Number(val('swap-deadline') || LIMITS.defaultDeadlineS);
+      if (amountOut <= 0n || amountOut > (lim.maxAmountOut ?? LIMITS.maxAmountOut)) throw Object.assign(new Error(), { code: 'BAD_AMOUNT' });
+      if (maxEth <= 0n) throw Object.assign(new Error(), { code: 'MAX_ETH_REQUIRED' });
+      if (!Number.isInteger(slippageBps) || slippageBps < LIMITS.minSlippageBps || slippageBps > lim.maxSlippageBps) throw Object.assign(new Error(), { code: 'BAD_SLIPPAGE' });
+      if (!Number.isInteger(deadlineS) || deadlineS < LIMITS.minDeadlineS || deadlineS > lim.maxDeadlineS) throw Object.assign(new Error(), { code: 'BAD_DEADLINE' });
+      const q = await sw.client.quote({ amountOut, maxEth, slippageBps, deadlineS });
+      if (epoch !== sw.epoch) return null;
+      sw.quote = q; text('swap-step', ''); text('swap-result', '');
+      return q;
+    } catch (e) { if (epoch === sw.epoch) { sw.quote = null; text('swap-step', 'Quote refused: ' + reasonText(e.code)); } return null; }
+    finally { if (epoch === sw.epoch) { sw.busy = false; renderQuote(); } }
+  }
+  async function swapExecute() {
+    const q = sw.quote, client = sw.client;
+    if (!q || !client || sw.busy) return null;
+    const epoch = sw.epoch;
+    if (client.quoteStatus(q) !== 'live') { text('swap-step', 'Swap refused: ' + reasonText('STALE_QUOTE')); renderQuote(); return null; }
+    sw.busy = true; swapControls();
+    try {
+      const out = await client.execute(q, { confirm: (d) => Promise.resolve(epoch === sw.epoch && win.confirm('Confirm swap on Uniswap v4?\n\nReceive exactly ' + formatUnits(d.amountOut)
+        + ' IMD at ' + short(d.recipient) + '\nPay at most ' + formatUnits(d.maxEth) + ' ETH (quoted ' + formatUnits(d.quotedEth) + ' ETH, ' + d.slippageBps + ' bps); unused ETH refunded to '
+        + short(d.refundTo) + '\nDeadline ' + new Date(Number(d.deadline) * 1000).toISOString() + ' · quote block ' + d.quoteBlock + '\n\n' + d.disclosure) === true) });
+      if (epoch !== sw.epoch) return null;
+      sw.quote = null;
+      text('swap-result', 'Swap verified from receipt in block ' + out.blockNumber + ': received ' + formatUnits(out.amountOut) + ' IMD, paid ' + formatUnits(out.paid) + ' ETH, refunded ' + formatUnits(out.refunded) + ' ETH. Tx ' + out.hash);
+      text('swap-step', 'Swap: done');
+      return out;
+    } catch (e) { if (epoch === sw.epoch) { text('swap-step', 'Swap stopped: ' + reasonText(e.code)); if (e.code === 'STALE_QUOTE' || e.code === 'ACCOUNT_CHANGED') sw.quote = null; } return null; }
+    finally { if (epoch === sw.epoch) { sw.busy = false; renderQuote(); } }
   }
   $('swap-check').addEventListener('click', swapStatus);
+  $('swap-quote')?.addEventListener('click', swapQuote);
+  $('swap-exec')?.addEventListener('click', swapExecute);
+  const quoteTimer = win.setInterval ? win.setInterval(() => { if (sw.quote) renderQuote(); }, 1000) : null;
 
-  renderWallets(); refreshGate(); renderShop(); renderAchievements(); loadBoards().catch(() => {}); swapStatus();
+  renderWallets(); refreshGate(); renderShop(); renderAchievements(); loadBoards().catch(() => {}); loadWalletPanels().catch(() => {}); swapStatus();
   renderPaid();
-  return Object.freeze({ state: st, refresh: () => { renderAchievements(); }, renderPaid, renew, buy, close: () => { if (timer) win.clearInterval(timer); registry?.close(); } });
+  mounted = true;
+  return Object.freeze({ state: st, refresh: () => { renderAchievements(); }, renderPaid, renew, buy,
+    boards: loadBoards, walletPanels: loadWalletPanels, swap: Object.freeze({ status: swapStatus, quote: swapQuote, execute: swapExecute, render: renderQuote, get state() { return { quote: sw.quote, ready: !!sw.client, policy: sw.policy, epoch: sw.epoch }; } }),
+    close: () => { if (timer) win.clearInterval(timer); if (quoteTimer) win.clearInterval(quoteTimer); registry?.close(); } });
 }
 
 // ======================================================================================================
