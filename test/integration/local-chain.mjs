@@ -75,7 +75,7 @@ export async function localChain(timestamp) {
     const result = await runTx(vm, { tx, block });
     const placement = await append(block, tx, result);
     const to = tx.to?.toString() ?? null;
-    receipts.set(hash, { ...placement, transactionHash: hash, to,
+    receipts.set(hash, { ...placement, transactionHash: hash, transactionIndex: '0x0', to,
       status: result.execResult.exceptionError ? '0x0' : '0x1', contractAddress: result.createdAddress?.toString() ?? null });
     transactions.set(hash, { hash, to, from: tx.getSenderAddress().toString(),
       input: bytesToHex(tx.data), blockHash: placement.blockHash, blockNumber: placement.blockNumber });

@@ -137,3 +137,9 @@ domain, authenticated peer identity, request scope and current revocation state.
 No launch credentials, deployed addresses, policy approvals, eligibility service, protected
 storage attestations, hosted origins or production signer operators were provided to this item.
 See [integration verification](AUDIT.md) for the remaining launch blockers and test results.
+
+## repair-e3 assemble (2026-11-28)
+- Public allowlist (`tools/site-graph.mjs`) now includes `web/js/app/panels.mjs` and `web/js/swap/policy.mjs` (swap policy mounted from browser panels).
+- Local fixture chain receipts now carry `transactionIndex`, required by the indexer's complete-block receipt audit.
+- Integration lifecycle reads the sealed witness record through the paginated manifest/page client (`createWitnessRecordClient`), replacing the removed single-response route.
+- Result: `node test/integration/check.mjs` exits 0 on local chain-1 EVM. Mainnet fork NOT RUN (no `IMD_FORK_RPC`); live Sepolia NOT RUN (blocked: requester-designated token/operators/receipts absent). Artifacts and `web/js/chain/pinned.mjs` were not regenerated in this run; no deployment descriptors written.

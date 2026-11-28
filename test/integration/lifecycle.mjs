@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createApplication } from '../../services/main/application.mjs';
 import { APPROVALS } from '../../services/main/operator.mjs';
-import { createPeerHandler, createPeerClient } from '../../services/verifier/transport.mjs';
+import { createPeerHandler, createPeerClient, createWitnessRecordClient } from '../../services/verifier/transport.mjs';
 import { PREFIX } from '../../services/verifier/config.mjs';
 import { epochOf, epochWindow, keccak256, keccakText } from '../../backend/protocol/index.mjs';
 import { MAINNET_IMD, DEV, SINK } from '../../services/indexer/abi.mjs';
@@ -316,8 +316,8 @@ export async function lifecycle(dir, publicRoot) {
     assert.equal(opened.data.royal, true);
     assert.equal(opened.data.snapshot.livesLeft, 1);
     const run = { sessionId: opened.data.sessionId, token: opened.data.token };
-    const witnessReader = createPeerClient({ ...options.witnessRecord, fetchImpl, clock });
-    await assert.rejects(witnessReader.request('GET', '/v1/witness/sessions/' + run.sessionId), { code: 'WITNESS_UNSEALED' });
+    const witnessReader = createWitnessRecordClient(createPeerClient({ ...options.witnessRecord, fetchImpl, clock }), { domain: { chainId: 1, ledger }, clock });
+    await assert.rejects(witnessReader.record(run.sessionId), { code: 'WITNESS_UNSEALED' });
     const originalReplay = net.routes.get('replay-verifier.test');
     const witnessed = Promise.withResolvers();
     const releaseAck = Promise.withResolvers();
@@ -362,7 +362,7 @@ export async function lifecycle(dir, publicRoot) {
       }
     }
     assert.equal(ended?.reason, 'death');
-    const record = await witnessReader.request('GET', '/v1/witness/sessions/' + run.sessionId);
+    const record = await witnessReader.record(run.sessionId);
     assert.equal(record.events[0].seq, 1);
     assert.ok(record.terminalRoot);
 

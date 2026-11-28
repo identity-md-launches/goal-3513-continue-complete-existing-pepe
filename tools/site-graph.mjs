@@ -5,9 +5,9 @@ export const LIMIT = 8 * 1024 * 1024;
 const vendorFiles = ['sha3.js', '_u64.js', 'utils.js', 'LICENSE'];
 const modules = [
   ...['main', 'controls', 'hud', 'storage', 'session', 'render', 'audio', 'perf'].map(name => `web/js/${name}.mjs`),
-  ...['catalog', 'config', 'gate', 'projections', 'share', 'ui', 'week'].map(name => `web/js/app/${name}.mjs`),
+  ...['catalog', 'config', 'gate', 'panels', 'projections', 'share', 'ui', 'week'].map(name => `web/js/app/${name}.mjs`),
   ...['abi', 'api', 'contract', 'index', 'pinned', 'provider', 'purchase', 'runtime'].map(name => `web/js/chain/${name}.mjs`),
-  ...['encode', 'index', 'route', 'swap'].map(name => `web/js/swap/${name}.mjs`),
+  ...['encode', 'index', 'policy', 'route', 'swap'].map(name => `web/js/swap/${name}.mjs`),
   'shared/achievements/index.mjs', 'game/engine.mjs', 'game/course-rng.mjs', 'game/replay-codec.mjs',
   ...['backend/protocol', 'web/js/chain'].flatMap(root =>
     vendorFiles.map(file => `${root}/vendor/noble-hashes-1.8.0/${file}`)),
