@@ -1,123 +1,129 @@
-# PEPE RUN contract review: RunVerifier + RunArcade
+# PEPE RUN contract re-review, episode 3 (repair-e3 / contracts-retest)
 
-**Release verdict: FAIL. Paid play must stay disabled.** Machine-readable copy: `report.json`.
-Validator: `node docs/audit/contracts/check.mjs`. It exits 0 when this review is current and its
-evidence holds. That exit code says nothing about whether the contracts are releasable.
+**Release verdict: FAIL. Paid play stays closed.** `node docs/audit/contracts/check.mjs` exiting 0 means only that
+this review's evidence is current and consistent. It is not release approval and not an independent audit.
 
-## Scope and what was audited
+The episode-2 review is kept verbatim and unedited as historical evidence in
+[`history/episode-2/`](history/episode-2/) (report, check, PoC suite), together with its evidence files in `evidence/`.
+None of it is current.
 
-| item | value |
-|---|---|
-| checkout commit | `5acf65cc641bbc1f5951f361d6c7a6027a8990c9` (contracts last changed by targets `rules` a91ed93 and `ledger` cd2adce) |
-| `src/RunVerifier.sol` sha256 | `39ca7f88291f27d2c8394248be158248c2b2b27cba5eea1b9d09fc7a92adcd7d` |
-| `src/RunArcade.sol` sha256 | `10b30e7b5482f6ab11b0c8a9b6b947d2bf344361828bbc96da4a531cc449f688` |
-| `src/arcade/IArcadeToken.sol` sha256 | `db9816ec090ebd26d154b4478e6d2489ca00882f88f286277b56f10b054f2c35` |
-| compiler | solc 0.8.26, optimizer 200, cancun, no CBOR metadata (root `foundry.toml`, unchanged) |
-| RunVerifier runtime keccak | `0x43b00f9610d6dc2759a6ea1c1c9ca53d1b362b54767ca88fe27bcdb6ae3dedb8` (3,273 B), equal to `deployments/manifest.json` |
-| RunArcade runtime keccak (immutables zeroed) | `0xd8cef72df20292861a7d7109af619869021eb26d66fe2d9f0ee610f33644bb59` (11,230 B), equal to the manifest |
-| RunArcade constructor | `(address verifier, address admissionAuthority, address scoreAuthority, address replayVerifier, address token)` |
-| RunArcade state-changing ABI | `purchase`, `submitScore`, `settle`, `absorbDonations`; nothing else, nothing payable; 44 functions in total |
-| RunVerifier | 17 functions, all view/pure, stateless |
+## Scope and source binding
 
-`check.mjs` recomputes all of the above. If any production source file changes, it fails and reports that this review is stale.
+| File | sha256 (current, re-checked by check.mjs) |
+| --- | --- |
+| `src/RunVerifier.sol` | `39ca7f88291f27d2c8394248be158248c2b2b27cba5eea1b9d09fc7a92adcd7d` |
+| `src/RunArcade.sol` | `b345572c61ed69b836b34f6eb0a19fa4f2fe84490c6136f81bb0fb45bd3288b3` |
+| `src/arcade/IArcadeToken.sol` | `db9816ec090ebd26d154b4478e6d2489ca00882f88f286277b56f10b054f2c35` |
 
-## Reviewer independence and authorship conflict
+Base commit `4afe05a3`. Compiled with solc 0.8.26, optimizer 200 and cancun, without CBOR (foundry.toml unchanged), using forge 1.8.3.
 
-I am the `contract-review` worker of this goal, an AI coding agent. I did not write either contract or the
-landed tests; the `rules` and `ledger` targets wrote them. The PoC harness in `test/audit-contracts/ContractAudit.t.sol`
-was written from scratch and imports nothing from `test/arcade`. **Conflict:** the authors and I are workers in the same
-contributor network, probably the same model family, working for the same requester. This is not an independent
-third-party or human audit, and paid release needs one.
+| Contract | runtime keccak256 | creation keccak256 | functions | state-changing |
+| --- | --- | --- | --- | --- |
+| RunVerifier | `0x43b00f9610d6…` | `0x34c2af0e720c…` | 17 | none |
+| RunArcade | `0x53becb91ebe0…` | `0xddc57bfa301b…` | 45 | `purchase`, `submitScore`, `settle`, `absorbDonations` |
 
-## Runs (actual)
+Neither runtime contains CREATE, CREATE2, CALLCODE, DELEGATECALL or SELFDESTRUCT. No function is payable. There is no owner, admin,
+withdraw, price, winner, grant, pause or upgrade selector.
 
-| command | outcome |
-|---|---|
-| `forge test --offline --match-path test/audit-contracts/ContractAudit.t.sol --match-contract '^ContractAuditPoC$'` | 22 passed, 0 failed, 0 skipped (fuzz 256 runs). A passing `test_POC_*` means the weakness **was reproduced**. |
-| `IMD_FORK_RPC=https://eth.drpc.org forge test --match-contract '^ContractAuditForkTest$' -vvv` | 1 passed at mainnet block 26,511,406 → `evidence/fork-audit-run.txt` |
-| `IMD_FORK_RPC=https://eth.drpc.org forge test --match-contract '^RunArcadeForkTest$' -vv` (landed) | **FAILED `InvalidRoles()`** → `evidence/fork-landed-test-run.txt` (see CR-02) |
-| `node test/arcade/check.mjs` (landed) | offline 34 passed; `FORK: NOT RUN` |
-| `forge test --offline --match-contract '^ContractAuditForkTest$'` | fails `ForkRpcRequired()` by design. A fork that did not run never counts as a skip or a pass. |
+## Prepared deployment artifacts: STALE (CR-10)
 
-**Fork evidence** (`evidence/chain-reads.txt`, `cast` against chain 1):
-- Block 26,511,406 has hash `0x93631a0b…aed7f7b9` and timestamp 1795841003.
-- IMD `0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7` has codehash `0x79a1ae14…66fec3bf` and owner `0x047F606f…54B7`.
-- Funding came from holder `0x4e0fA57B…1ADbc`, which held 34.5 IMD and was impersonated.
+`deployments/manifest.json`, `deployments/compiled/RunArcade.json` and `web/js/chain/pinned.mjs` still pin the
+episode-2 RunArcade: source `10b30e7b…`, runtime `0xd8cef72d…`. That version has no verifier pin and no commitment
+uniqueness. `node script/build.mjs --check` exits 1, and all four outputs are STALE
+([evidence/episode-3/bytecode-verification.txt](evidence/episode-3/bytecode-verification.txt)). RunVerifier's
+bytecode hashes still match. The check rejects stale hashes, and once the artifacts are rebuilt it will demand a re-review.
 
-Results on real IMD:
-- **Purchases:** a skin, Royal and two entries, 17 IMD in total. The ledger received 8.5 IMD, the sink balance went from 875.583082017371132001 to 879.833082017371132001 IMD (+4.25), and the developer received 4.25 IMD. `totalSupply` stayed at 4,215,874,631.149 IMD through the purchases and through settlement.
-- **Collusion:** the two score keys signed a fabricated 129,600 m score, and `settle()` paid the full 8.5 IMD pot to it.
+## Authorship and conflict statement
 
-This is a fork simulation of a ledger deployed locally on the fork. It is not a mainnet or Sepolia deployment and does not show mainnet safety. The RPC
-was a public archive endpoint, not an approved production RPC.
+This is **not an independent audit**. The reviewer is an AI worker of the same contributor network and probably the same model family as the
+contract authors (contract-boundary and earlier rules/ledger targets), paid by the same requester. It did not write
+`src/*.sol`, `test/arcade` or the score-security experiment. It does maintain the audit harness `test/audit-contracts`,
+which earlier workers in this review role wrote and this run extended, so it is reviewing its own harness. That harness had a real defect (F-00 below).
+**An external third-party security audit is still required before paid release.**
+
+## Review of the score-security-path experiment
+
+[`docs/audit/score-security`](../score-security/report.json) runs the v2 replay and witness code natively, off-chain. It shows that a
+validity check *could* reject altered distance, seed openings, seed blocks and inputs, and *could* accept a run with no signatures.
+It changes no contract. `RunArcade.submitScore` still needs both signatures and checks no replay and no seed opening.
+Its own report lists no fixed findings and says that the consensus proof and contract binding are open. It also says that missing evidence or
+inclusion still blocks scoring, so withholding remains possible. **It does not close F-01, F-02 or F-03.** Neither does the role separation or the
+CR-01 verifier pin: the genuine pinned verifier still accepts any score that both keys sign.
 
 ## Findings
 
-The original F-00..F-15 descriptions are not in this repository, in its trunk 6b08ee0, or in the previous goal's
-repository (6083f1b). Only F-00, F-01, F-04, F-05/06/07/11, F-09 and F-12/F-15 are named in `docs/arcade.md`. For the
-other IDs I reconstructed the labels from the topics this review was asked to cover, and `report.json` marks them `origin: "label reconstructed"`.
-I re-ran every one of them against the current code.
+PoC tests (`test_POC_*`) pass when a weakness is **reproduced**. Regression tests (`test_REG_*`, `invariant_*`) pass when a fix
+**holds**. The exploit PoCs for CR-01 and CR-04 no longer reproduce, so they were turned into negative regressions. Their original
+bodies are kept in `history/episode-2/ContractAudit.t.sol.txt`.
 
-| ID | severity | status | summary | tests |
-|---|---|---|---|---|
-| F-00 | high | fixed | three distinct, code-free, non-SINK/DEV signers; fixed signature order | `test_REG_F00_F09_RoleSeparation` |
-| **F-01** | **high** | **open** | the two score keys can jointly crown any entry, even one that never played, at up to 129,600 m and take the full pot; at the ceiling, a lower-ID colluder wins ties. Reproduced offline **and on real IMD** | `test_POC_F01_CollusionArbitraryWinner`, `test_POC_F01_CeilingTieGoesToEarlierColluder`, `testFork_POC_RealIMD_PurchasesCollusionSettlement` |
-| **F-02** | **high** | **open** | signature withholding: **either** signer alone can veto any score, so a lower score wins or the pot rolls over every week; signatures delivered late are worthless | `test_POC_F02_WithholdingBestScoreLowerWins`, `test_POC_F02_WithholdAllForcesRollover`, `test_POC_F02_LateDeliveredSignaturesRejected` |
-| F-03 | medium | partially-fixed | rules hash, seed commitment, wallet, epoch, Royal flag and the ceiling are enforced; the seed opening, entryBlock+2 blockhash and replay are not checked on-chain (root of F-01) | `test_REG_F03_SeedRulesAndBounds` |
-| F-04 | high | fixed | EIP-712 domain binds chain ID and the calling ledger; malleated or invalid-v signatures rejected | `test_REG_F04_DomainSeparation`, `test_REG_F04_Malleability` |
-| F-05 | high | fixed | prices 1/5/10 IMD; split 50/25/25 to pot, `0x…dEaD` and `0x83027AD9d0D5374335086c539dADD1db983441B0` | `test_REG_F05_F07_F11_EconomicsAndSink`, fork |
-| F-06 | high | fixed | `transfer` to the sink, never `burn()`. Circulating supply goes down; **totalSupply stays the same** (fork evidence) | same |
-| F-07 | medium | fixed | exact balance deltas and an unchanged totalSupply on every transfer; IMD address pinned on chain 1 | `test_REG_F05_F07_F11_EconomicsAndSink` |
-| F-08 | high | fixed | nonces consumed for every action type, one score per entry, `msg.sender == wallet` | `test_REG_F08_SingleUse` |
-| F-09 | high | fixed | immutable SCORE_AUTHORITY, distinct from the admission key. **The split does not resolve F-01 or F-02** | `test_REG_F00_F09_RoleSeparation` |
-| F-10 | medium | fixed | Royal is weekly, does not stack, is snapshotted per entry, closes at 19:30 UTC and expires Sunday 20:00 UTC | `test_REG_F10_RoyalPersistenceAndExpiry` |
-| F-11 | medium | fixed | payer, ledger, sink and DEV deltas checked; any short or false transfer reverts the whole purchase | `test_REG_F05_F07_F11_EconomicsAndSink` |
-| F-12 | high | fixed | liabilities are conserved through rollover and settlement; the balance always covers them (fuzzed) | `test_REG_F12_F15_LiabilitiesAndReentrancy`, `testFuzz_REG_Conservation` |
-| F-13 | medium | fixed | week is Sunday 20:00 to Sunday 20:00 UTC; entries close 19:30; score while t < end, settle when t ≥ end; tie to lower entry ID; rollover across several weeks | `test_REG_F13_CutoffsTiesRollover` |
-| F-14 | high | fixed | permissionless O(1) settle pays the winner, never the caller; no admin, withdraw or grant selectors; no DELEGATECALL/CALLCODE/CREATE/SELFDESTRUCT opcodes | `test_REG_F14_PermissionlessSettlement`, `test_REG_F14_NoAdminSurface` |
-| F-15 | medium | fixed | donations become liabilities only through the permissionless `absorbDonations`; token re-entry is blocked | `test_REG_F12_F15_LiabilitiesAndReentrancy` |
-| **CR-01** | **medium** | open (mitigated off-chain) | RunArcade accepts **any** verifier contract, so a permissive one is a backdoor that accepts unsigned scores. Only the wallet and `deploy.mjs verify-onchain` code-hash checks catch it | `test_POC_CR01_UnpinnedVerifierAcceptsUnsignedScores` |
-| CR-02 | low | open | the landed `RunArcadeForkTest` keys 0xA11CE, 0xB0B and 0xA1 are EIP-7702-delegated on mainnet, so it can never pass (`InvalidRoles`) | fork evidence |
-| CR-03 | low | open (mitigated off-chain) | entries close 30 min before week end, but a run can last 2 h; only the admission service's `MIN_PLAY_WINDOW_S` stops unscoreable entries | `test_POC_CR03_LateEntryFullRunCannotBeScored` |
-| CR-04 | low | open | seed commitments may be reused, giving a known course | `test_POC_CR04_SeedCommitmentReuseAccepted` |
-| CR-05 | low | open | a reverting winner payout freezes that week and all later weeks; not reachable with today's IMD source (no blacklist or pause) | `test_POC_CR05_RevertingPayoutFreezesAllLaterWeeks` |
-| CR-06 | info | disclosure | the DEV wallet may play and win | `test_POC_CR06_DeveloperMayWin` |
-| CR-07 | info | disclosure | IMD is an ownable LayerZero OFT; supply can change outside RunArcade | fork |
-| CR-08 | info | disclosure | Royal gives one revive per run for every run in the Royal week; requester to confirm intent | `test_REG_F10_RoyalPersistenceAndExpiry` |
-| CR-09 | info | disclosure | `Distributed.burned` means the amount sent to the sink | `test_REG_F05_F07_F11_EconomicsAndSink` |
+| ID | Severity | Episode 3 status (episode 2) | Evidence |
+| --- | --- | --- | --- |
+| **F-01** | **high** | **open** (open) | Two score keys crown a fabricated 129,600 m entry, and `settle()` pays it the whole pot. Reproduced offline and on the real-IMD fork. `test_POC_F01_CollusionArbitraryWinner`, `test_POC_F01_CeilingTieGoesToEarlierColluder`, fork |
+| **F-02** | **high** | **open** (open) | Withholding or delaying either signature removes the best run or forces rollover. `test_POC_F02_*` (3) |
+| **F-03** | **medium** | **partially fixed** (partially fixed) | Bindings and the ceiling hold. **The seed opening is never checked on-chain**: a score with a zero replay hash is accepted. One known secret can be re-salted into unlimited distinct commitments. `test_REG_F03_SeedRulesAndBounds`, `test_POC_F03_SeedOpeningNeverCheckedOnChain`, `test_POC_F03_ResaltedKnownSeedAccepted` |
+| F-00 | high | fixed (fixed) | Role separation holds. **Harness defect repaired:** in episode 2, the score half of `test_REG_F00_F09_RoleSeparation` never ran, because the inline `scoreDigest` call was consumed by `expectRevert` and the run reported 16,169 gas. It now runs, and it also proves that the correct key pair is accepted |
+| F-04 | high | fixed | `test_REG_F04_DomainSeparation`, `test_REG_F04_Malleability` |
+| F-05, F-06 | high | fixed | 25% goes to `0x…dEaD` by direct transfer: **circulating supply goes down, totalSupply is unchanged**. On the fork, 17 IMD of purchases sent +4.25 to the sink and +4.25 to the developer, with totalSupply 4,215,874,631.149 IMD throughout |
+| F-07, F-11 | medium | fixed | Prices are exactly 1/5/10 IMD with a 50/25/25 split. `test_REG_F05_F07_F11_EconomicsAndSink`, `invariant_SplitExact` |
+| F-08, F-09 | high | fixed | Single-use nonces and scores. Distinct roles, and code-carrying signers are refused |
+| F-10 | medium | fixed | Royal lasts for its purchase week only, gives one extra life per run, expires Sunday 20:00 UTC and is snapshotted per entry |
+| F-12, F-15 | high/medium | fixed | Liabilities are backed, donations are absorbed only via `absorbDonations`, and re-entry is blocked. Fuzz plus `invariant_BackedAndConserved` |
+| F-13 | medium | fixed | Week runs Sunday 20:00 to Sunday 20:00 UTC, entries close 19:30, ties go to the lower entry ID, and rollover spans multiple weeks |
+| F-14 | high | fixed | Settlement is permissionless and pays the winner, never the caller. No admin surface (invariant: no value reaches a non-player) |
+| CR-01 | medium | **fixed** (open, mitigated off-chain) | A permissive verifier, an extended lookalike, etched code and a code-less address are all rejected with `VerifierIdentity`. A genuine copy is accepted, and the rejection also holds on the fork. `test_REG_CR01_MaliciousVerifierRejected` |
+| CR-02 | low | **fixed** (open) | The landed fork test now uses label keys asserted code-free, and it **passed** on the fork. addr(0xA11CE), addr(0xB0B) and addr(0xA1) still carry `0xef0100…` EIP-7702 code at block 26511406 |
+| CR-03 | low | open, mitigated off-chain | `test_POC_CR03_LateEntryFullRunCannotBeScored` |
+| CR-04 | low | **fixed** (open) | A repeated commitment is rejected for any wallet in any later week, atomically. `test_REG_CR04_RepeatedCommitmentRejected`. The secrecy residual is tracked under F-03 |
+| CR-05 | low | open | A reverting payout freezes all later weeks (today's IMD is not able to do this). `test_POC_CR05_RevertingPayoutFreezesAllLaterWeeks` |
+| CR-06 | info | disclosure | The developer wallet may play and win |
+| CR-07 | info | disclosure | IMD is an ownable OFT (owner `0x047F606f…` at the fork block), and its supply can change outside RunArcade |
+| CR-08 | info | disclosure | Royal gives one revive per run for every run in the Royal week |
+| CR-09 | info | disclosure | `Distributed.burned` means the amount sent to the sink, not a supply burn |
+| **CR-10** | **medium** | **open** (new) | The prepared deployment artifacts and wallet pins are stale (see above). Checked by `check:prepared-bytecode` |
 
-### Actionable remediation (for the ledger and rules owners; this review changes no production source)
+Blocking for release: F-01, F-02, F-03 and CR-10, plus every missing input below.
 
-1. **F-01 and F-02 (blocking).** Add a signer-independent path that has no admin veto. One option: the player or anyone submits the
-   committed replay, there is a public challenge window before `settle()`, and a fraud proof re-executes the replay against the revealed seed.
-   The other option is k-of-n bonded, disclosed, independent signers, where no single signer can veto and replays are published under `replayHash`.
-   A score ceiling or a role split is not a fix.
-2. **CR-01.** Pin `VERIFIER.codehash`, or have RunArcade deploy its own RunVerifier.
-3. **CR-03 and CR-04.** Enforce the play window and unique commitments on-chain, or test the admission rules end to end.
-4. **CR-02.** Replace the fork-test keys with code-free, label-derived keys and assert `code.length == 0`.
+## Real-IMD fork evidence
 
-## Missing inputs (exact)
+Chain 1, block 26511406, hash `0x93631a0b503fc9593bc0dc9c9b3482a4f2feada79e9e305bc914e661aed7f7b9`, parent
+`0xd32edf7a…`. IMD `0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7` has 22,990 bytes of code with codehash
+`0x79a1ae149d27d4aae006d4dd75cb834222c9623799bbf34359428aaf66fec3bf`. The reads came from the public endpoint `https://eth.drpc.org`,
+which is not an approved production RPC. See [chain-reads](evidence/episode-3/chain-reads.txt),
+[audit fork run](evidence/episode-3/fork-audit-run.txt) and [landed fork run](evidence/episode-3/fork-landed-test-run.txt).
+This is a fork simulation of a locally deployed ledger, not a deployment. When `check.mjs` runs without `IMD_FORK_RPC`, it reports
+the fork as **NOT RUN** and validates the recorded, hash-pinned logs instead.
 
-- Production EOAs and independent operators for ADMISSION_AUTHORITY, SCORE_AUTHORITY and REPLAY_VERIFIER, with custody evidence. No stand-in values were used.
-- A decision on how to remediate F-01 and F-02. This needs a contract change.
-- A Sepolia deployment with a test ERC-20, and its receipts.
-- An approved archive RPC for repeatable fork evidence.
-- An independent third-party security audit.
+## Remediation (for the ledger and rules owners; this review changes no production source)
+
+1. **F-01, F-02 and F-03:** add a signer-independent score path that has no veto. Two options: (a) anyone submits the committed replay and the seed opening,
+   followed by a public challenge window with an on-chain or fraud-proof re-execution; or (b) k-of-n bonded, disclosed, independent signers
+   with published replays, combined with an on-chain seed opening checked against the commitment and a future block hash.
+2. **CR-10:** run `node script/build.mjs`, regenerate the `web/js/chain/pinned.mjs` pins, then re-run this check, which will require a re-review.
+3. **CR-03 and CR-05:** enforce the play window on-chain, or test admission end to end. Consider a pull-payment fallback for a reverting payout.
+
+## Missing inputs
+
+- Production operators and EOAs for ADMISSION_AUTHORITY, SCORE_AUTHORITY and REPLAY_VERIFIER, with custody evidence. None were substituted.
+- A requester decision and a contract change for F-01, F-02 and F-03.
+- Rebuilt deployment artifacts and pins (CR-10).
+- A Sepolia ERC-20 designated by the requester, a Sepolia deployment and its receipts.
+- An approved archive RPC.
+- An external security audit.
 - Legal eligibility, terms, jurisdiction and IP approvals.
 
-## Untested areas
+## Untested
 
-- Live mainnet or Sepolia deployments, and code hashes with immutables filled in.
-- Correctness of the off-chain replay verifier (the contract trusts it).
-- MEV, censorship and proposer withholding near the 19:30 and 20:00 UTC boundaries.
-- Gas cost of catching up settlement after long dormancy.
-- Formal verification. Fuzzing was limited to 256 runs.
-- Sepolia tokens other than the honest test double and the landed fault modes.
+- Live or Sepolia deployments with immutables filled in.
+- Correctness of the off-chain verifier and witness.
+- MEV, censorship and proposer withholding at 19:30 and 20:00 UTC.
+- Gas for catching up on dormant settlement.
+- Formal verification. Coverage is limited to 256 fuzz runs and 48×40 invariant calls.
+- IMD owner actions during a live week.
+- Non-IMD Sepolia tokens.
 
 ## Reproduce
 
 ```sh
-node docs/audit/contracts/check.mjs
-forge test --offline --match-path test/audit-contracts/ContractAudit.t.sol --match-contract '^ContractAuditPoC$' -vv
-IMD_FORK_RPC=<archive RPC serving block 26511406> forge test --match-contract '^ContractAuditForkTest$' -vvv
+node docs/audit/contracts/check.mjs                 # evidence validity; prints RELEASE VERDICT separately
+IMD_FORK_RPC=<archive RPC serving block 26511406> node docs/audit/contracts/check.mjs   # also re-runs the fork
 ```

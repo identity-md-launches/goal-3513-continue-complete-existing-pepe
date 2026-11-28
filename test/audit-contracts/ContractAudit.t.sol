@@ -6,6 +6,11 @@ pragma solidity 0.8.26;
 // ledger author's fixtures. Tests named test_POC_* PASS when the weakness is REPRODUCED on current code;
 // tests named test_REG_* PASS when the original finding's fix holds. A passing PoC is evidence of an
 // open finding, never a release pass. See docs/audit/contracts/report.md.
+//
+// Episode 3 (repair-e3 contracts-retest): the episode-2 PoCs for CR-01 (unpinned verifier) and CR-04
+// (seed-commitment reuse) no longer reproduce on src/RunArcade.sol sha256 b345572c… and were converted into
+// the negative regressions test_REG_CR01_* / test_REG_CR04_*. Their original bodies are kept verbatim as
+// historical evidence in docs/audit/contracts/history/episode-2/ContractAudit.t.sol.txt.
 
 import {RunVerifier} from "../../src/RunVerifier.sol";
 import {RunArcade} from "../../src/RunArcade.sol";
@@ -62,14 +67,19 @@ contract AuditToken {
     function _move(address f, address t, uint256 a) private { balanceOf[f] -= a; balanceOf[t] += a; }
 }
 
-/// @dev A deployer-supplied verifier that accepts everything. RunArcade's constructor only checks that
-///      the verifier has code and exposes RULES_HASH(); it does not pin the genuine RunVerifier.
+/// @dev A deployer-supplied verifier that accepts everything (malicious-verifier fixture). In episode 2
+///      RunArcade accepted it; since CR-01 was fixed the constructor must reject it (VerifierIdentity).
 contract PermissiveVerifier {
     function RULES_HASH() external pure returns (bytes32) {
         return 0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338;
     }
     function verifyAdmission(RunVerifier.Admission calldata, address, bytes calldata) external pure returns (bool) { return true; }
     function verifyScore(RunVerifier.Score calldata, address, address, bytes calldata, bytes calldata) external pure returns (bool) { return true; }
+}
+
+/// @dev Lookalike: the genuine RunVerifier logic with one extra function (different runtime code).
+contract ExtendedVerifier is RunVerifier {
+    function extra() external pure returns (uint256) { return 1; }
 }
 
 abstract contract AuditBase {
@@ -232,22 +242,6 @@ contract ContractAuditPoC is AuditBase {
         arcade.submitScore(s, a, b);
     }
 
-    /// CR-01: RunArcade accepts any deployer-supplied verifier, even on chain 1.
-    function test_POC_CR01_UnpinnedVerifierAcceptsUnsignedScores() public {
-        PermissiveVerifier pv = new PermissiveVerifier();
-        RunArcade evil = new RunArcade(RunVerifier(address(pv)), VM.addr(ADM_KEY), VM.addr(SCORE_KEY), VM.addr(REPLAY_KEY), tok);
-        RunVerifier.Admission memory a = _adm(mallory, 1, 0, bytes32(0));
-        a.epoch = evil.currentEpoch();
-        VM.prank(mallory);
-        token.approve(address(evil), E);
-        VM.prank(mallory);
-        uint256 id = evil.purchase(a, ""); // no admission signature at all
-        RunArcade.Entry memory e = evil.entryOf(id);
-        RunVerifier.Score memory s = RunVerifier.Score(mallory, bytes32(id), e.epoch, 129_600, false, e.seedCommitment, RULES, bytes32(0), block.timestamp);
-        evil.submitScore(s, "", "");
-        require(evil.weekOf(EPOCH).bestEntryId == id, "unsigned score accepted");
-    }
-
     /// CR-03: entries are admitted until 19:30 UTC but a legal run lasts up to 7,200 s; the contract
     /// itself does not stop an admission whose full run cannot be scored before 20:00 UTC.
     function test_POC_CR03_LateEntryFullRunCannotBeScored() public {
@@ -263,12 +257,24 @@ contract ContractAuditPoC is AuditBase {
         arcade.submitScore(s, a, b);
     }
 
-    /// CR-04: the ledger does not require unique seed commitments; reuse (known course) is accepted.
-    function test_POC_CR04_SeedCommitmentReuseAccepted() public {
-        bytes32 c = keccak256("reused commitment");
-        uint256 a = _buyWith(alice, 1, 0, c);
-        uint256 b = _buyWith(mallory, 1, 0, c);
-        require(arcade.entryOf(a).seedCommitment == arcade.entryOf(b).seedCommitment, "reuse accepted");
+    /// F-03 (residual seed-opening exploit): the ledger never receives or checks a seed opening. A score
+    /// whose replay hash commits to nothing, for a course whose seed was never revealed anywhere on-chain,
+    /// is accepted. Course secrecy and opening correctness rest entirely on the off-chain signers.
+    function test_POC_F03_SeedOpeningNeverCheckedOnChain() public {
+        bytes32 c = keccak256(abi.encode("seed known to the admission operator", uint256(1)));
+        uint256 id = _buyWith(mallory, 1, 0, c);
+        _submit(id, 99_999, bytes32(0)); // zero replay hash, no opening, no evidence
+        RunArcade.Entry memory e = arcade.entryOf(id);
+        require(e.scored && e.seedCommitment == c && arcade.weekOf(EPOCH).bestEntryId == id, "unopened seed scored");
+    }
+
+    /// F-03 / CR-04 residual: the commitment is unique on-chain, but the secret under it is not. The
+    /// admission operator can re-salt the same known seed for any number of entries; the ledger cannot tell.
+    function test_POC_F03_ResaltedKnownSeedAccepted() public {
+        bytes32 secret = keccak256("leaked course seed");
+        uint256 a = _buyWith(mallory, 1, 0, keccak256(abi.encode(secret, uint256(1))));
+        uint256 b = _buyWith(mallory, 1, 0, keccak256(abi.encode(secret, uint256(2))));
+        require(arcade.entryOf(a).seedCommitment != arcade.entryOf(b).seedCommitment && b == a + 1, "re-salted secret admitted twice");
     }
 
     /// CR-05: a payout that reverts blocks this and every later week (strictly sequential settlement).
@@ -306,13 +312,19 @@ contract ContractAuditPoC is AuditBase {
         new RunArcade(verifier, adm, sc, address(this), tok); // contract signer
         uint256 id = _buy(alice, 1, 0);
         RunVerifier.Score memory s = _score(id, 9, keccak256("r"));
+        // Episode-3 harness repair: signatures are computed BEFORE expectRevert. Building them inline made
+        // the scoreDigest staticcall the "next call", so the episode-2 run never exercised these checks.
         bytes memory sa = _sigScore(arcade, s, SCORE_KEY);
+        bytes memory sAdm = _sigScore(arcade, s, ADM_KEY);
+        bytes memory sRep = _sigScore(arcade, s, REPLAY_KEY);
         VM.expectRevert(RunVerifier.InvalidSignature.selector);
         arcade.submitScore(s, sa, sa); // same key twice
         VM.expectRevert(RunVerifier.InvalidSignature.selector);
-        arcade.submitScore(s, _sigScore(arcade, s, ADM_KEY), _sigScore(arcade, s, REPLAY_KEY));
+        arcade.submitScore(s, sAdm, sRep); // admission key cannot stand in for the score authority
         VM.expectRevert(RunVerifier.InvalidSignature.selector);
-        arcade.submitScore(s, _sigScore(arcade, s, REPLAY_KEY), sa); // swapped order
+        arcade.submitScore(s, sRep, sa); // swapped order
+        arcade.submitScore(s, sa, sRep); // the correct pair is accepted (the checks above are not vacuous)
+        require(arcade.entryOf(id).scored, "scored with both independent keys");
     }
 
     /// F-04: EIP-712 domain binds chain ID and the calling ledger.
@@ -547,6 +559,59 @@ contract ContractAuditPoC is AuditBase {
         require(token.balanceOf(address(arcade)) == arcade.liabilities(), "conserved");
     }
 
+    /// CR-01 regression (was test_POC_CR01_UnpinnedVerifierAcceptsUnsignedScores): every malicious or
+    /// lookalike verifier is rejected at construction; only the exact RunVerifier runtime is accepted.
+    function test_REG_CR01_MaliciousVerifierRejected() public {
+        address adm = VM.addr(ADM_KEY);
+        address sc = VM.addr(SCORE_KEY);
+        address rp = VM.addr(REPLAY_KEY);
+        PermissiveVerifier pv = new PermissiveVerifier();
+        VM.expectRevert(RunArcade.VerifierIdentity.selector);
+        new RunArcade(RunVerifier(address(pv)), adm, sc, rp, tok);
+        ExtendedVerifier ev = new ExtendedVerifier(); // genuine logic + one extra function: different code
+        VM.expectRevert(RunArcade.VerifierIdentity.selector);
+        new RunArcade(RunVerifier(address(ev)), adm, sc, rp, tok);
+        address etched = address(uint160(uint256(keccak256("contract-review.etched-verifier"))));
+        VM.etch(etched, type(PermissiveVerifier).runtimeCode);
+        VM.expectRevert(RunArcade.VerifierIdentity.selector);
+        new RunArcade(RunVerifier(etched), adm, sc, rp, tok);
+        VM.expectRevert(); // no code at all
+        new RunArcade(RunVerifier(address(uint160(uint256(keccak256("contract-review.empty"))))), adm, sc, rp, tok);
+        // A second genuine (stateless) copy is accepted; identity is code, not address.
+        RunArcade ok = new RunArcade(new RunVerifier(), adm, sc, rp, tok);
+        require(address(ok.VERIFIER()).codehash == keccak256(type(RunVerifier).runtimeCode), "genuine accepted");
+        require(address(arcade.VERIFIER()).codehash == address(verifier).codehash, "suite ledger pinned");
+        // And unsigned admissions are refused by the genuine verifier.
+        RunVerifier.Admission memory a = _adm(mallory, 1, 0, bytes32(0));
+        _approve(mallory, E);
+        VM.prank(mallory);
+        VM.expectRevert();
+        arcade.purchase(a, "");
+    }
+
+    /// CR-04 regression (was test_POC_CR04_SeedCommitmentReuseAccepted): a repeated entry commitment is
+    /// rejected for any wallet and any later week, atomically (no nonce, balance or entry ID consumed).
+    function test_REG_CR04_RepeatedCommitmentRejected() public {
+        bytes32 c = keccak256("reused commitment");
+        uint256 first = _buyWith(alice, 1, 0, c);
+        require(arcade.seedCommitmentUsed(c) && arcade.entryOf(first).seedCommitment == c, "recorded");
+        address[2] memory who = [alice, mallory];
+        for (uint256 k; k < 2; ++k) {
+            if (k == 1) VM.warp(arcade.epochStart(EPOCH + 1) + 10);
+            RunVerifier.Admission memory a = _adm(who[k], 1, 0, c);
+            bytes memory sig = _sigAdm(arcade, a, ADM_KEY);
+            _approve(who[k], E);
+            uint256 bal = token.balanceOf(who[k]);
+            uint256 last = arcade.lastEntryId();
+            uint256 liab = arcade.liabilities();
+            VM.prank(who[k]);
+            VM.expectRevert(RunArcade.SeedCommitmentUsed.selector);
+            arcade.purchase(a, sig);
+            require(!arcade.nonceUsed(who[k], a.nonce), "nonce not consumed");
+            require(token.balanceOf(who[k]) == bal && arcade.lastEntryId() == last && arcade.liabilities() == liab, "atomic");
+        }
+    }
+
     /// Fuzz: arbitrary purchase/score interleavings never strand or create liabilities.
     function testFuzz_REG_Conservation(uint256 seed) public {
         uint256 total;
@@ -562,6 +627,134 @@ contract ContractAuditPoC is AuditBase {
         arcade.settle();
         uint256 left = arcade.weekOf(EPOCH).bestEntryId == 0 ? total : 0;
         require(arcade.liabilities() == left && token.balanceOf(address(arcade)) == left, "settled");
+    }
+}
+
+/// @dev Stateful handler for the economic/admin invariant suite. Every token movement it can cause goes
+///      through RunArcade; ghosts record what the ledger was paid so splits can be checked exactly.
+contract AuditHandler is AuditBase {
+    AuditToken internal token;
+    address[3] internal actors;
+    uint256 public paidIn;
+    uint256 public donated;
+    uint256 public sink0;
+    uint256 public dev0;
+    uint256 public calls;
+
+    constructor(RunVerifier v, RunArcade a, AuditToken t) {
+        verifier = v;
+        arcade = a;
+        token = t;
+        tok = IArcadeToken(address(t));
+        _initActors();
+        actors = [alice, bob, mallory];
+        sink0 = t.balanceOf(SINK);
+        dev0 = t.balanceOf(DEV);
+    }
+
+    function _approve(address w, uint256 amount) internal override {
+        VM.prank(w);
+        token.approve(address(arcade), amount);
+    }
+
+    function _pay(address w, uint8 action, uint256 sku) internal {
+        uint256 price = arcade.priceOf(action);
+        if (token.balanceOf(w) < price) return;
+        _buy(w, action, sku);
+        paidIn += price;
+    }
+
+    function buyEntry(uint256 who) external { calls++; _pay(actors[who % 3], 1, 0); }
+    function buySkin(uint256 who, uint256 sku) external { calls++; _pay(actors[who % 3], 2, 1 + sku % 20); }
+    function buyRoyal(uint256 who) external { calls++; _pay(actors[who % 3], 3, 21); }
+
+    function score(uint256 seed, uint256 meters) external {
+        calls++;
+        uint256 last = arcade.lastEntryId();
+        if (last == 0) return;
+        uint256 id = 1 + seed % last;
+        RunArcade.Entry memory e = arcade.entryOf(id);
+        if (e.scored || block.timestamp >= arcade.epochEnd(e.epoch)) return;
+        _submit(id, meters % (arcade.MAX_SCORE_METERS() + 1), bytes32(seed));
+    }
+
+    function donate(uint256 amount) external {
+        calls++;
+        amount = amount % (3 * E);
+        token.mint(address(arcade), amount);
+        donated += amount;
+    }
+
+    function absorb() external { calls++; arcade.absorbDonations(); }
+
+    function elapse(uint256 dt) external {
+        calls++;
+        VM.warp(block.timestamp + dt % 2 days);
+    }
+
+    function settleOne() external {
+        calls++;
+        uint256 h0 = token.balanceOf(address(this));
+        try arcade.settle() {} catch {}
+        require(token.balanceOf(address(this)) == h0, "caller never paid");
+    }
+
+    function players() external view returns (uint256 s) {
+        for (uint256 i; i < 3; ++i) s += token.balanceOf(actors[i]);
+    }
+}
+
+/// @notice Offline invariant suite: conservation, exact 50/25/25 split, supply unchanged by the sink,
+///         liabilities fully backed, and no path that pays a non-player (no admin withdrawal exists).
+contract ContractAuditInvariant {
+    AVm internal constant VM = AVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    address internal constant IMD = 0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7;
+    address internal constant SINK = 0x000000000000000000000000000000000000dEaD;
+    address internal constant DEV = 0x83027AD9d0D5374335086c539dADD1db983441B0;
+    AuditToken internal token;
+    RunArcade internal arcade;
+    AuditHandler internal handler;
+    uint256 internal supply0;
+    uint256 internal players0;
+
+    function setUp() public {
+        VM.chainId(1);
+        VM.warp(331_200 + 2950 * 604_800 + 3_600);
+        VM.etch(IMD, type(AuditToken).runtimeCode);
+        token = AuditToken(IMD);
+        RunVerifier v = new RunVerifier();
+        arcade = new RunArcade(v, VM.addr(uint256(keccak256("contract-review.admission"))),
+            VM.addr(uint256(keccak256("contract-review.score"))), VM.addr(uint256(keccak256("contract-review.replay"))), IArcadeToken(IMD));
+        handler = new AuditHandler(v, arcade, token);
+        token.mint(VM.addr(uint256(keccak256("contract-review.alice"))), 200e18);
+        token.mint(VM.addr(uint256(keccak256("contract-review.bob"))), 200e18);
+        token.mint(VM.addr(uint256(keccak256("contract-review.mallory"))), 200e18);
+        supply0 = token.totalSupply();
+        players0 = handler.players();
+    }
+
+    function targetContracts() public view returns (address[] memory t) {
+        t = new address[](1);
+        t[0] = address(handler);
+    }
+
+    /// forge-config: default.invariant.runs = 48
+    /// forge-config: default.invariant.depth = 40
+    function invariant_SplitExact() public view {
+        require((token.balanceOf(SINK) - handler.sink0()) * 4 == handler.paidIn(), "sink != 25%");
+        require((token.balanceOf(DEV) - handler.dev0()) * 4 == handler.paidIn(), "developer != 25%");
+    }
+
+    /// forge-config: default.invariant.runs = 48
+    /// forge-config: default.invariant.depth = 40
+    function invariant_BackedAndConserved() public view {
+        uint256 bal = token.balanceOf(address(arcade));
+        require(bal >= arcade.liabilities(), "liabilities unbacked");
+        require(token.totalSupply() == supply0 + handler.donated(), "supply changed by ledger or sink");
+        // Every token is with a player, the ledger, the sink or the developer: nobody else is ever paid.
+        require(handler.players() + bal + (token.balanceOf(SINK) - handler.sink0()) + (token.balanceOf(DEV) - handler.dev0())
+            == players0 + handler.donated(), "value escaped to a non-player");
+        require(token.balanceOf(address(handler)) == 0, "caller/handler paid");
     }
 }
 
@@ -600,8 +793,18 @@ contract ContractAuditForkTest is AuditBase {
         tok = IArcadeToken(IMD);
         _initActors();
         require(VM.addr(ADM_KEY).code.length == 0 && VM.addr(SCORE_KEY).code.length == 0 && VM.addr(REPLAY_KEY).code.length == 0, "signers are code-free EOAs");
+        // CR-02 evidence: the well-known keys used by the episode-2 landed fork test carry EIP-7702
+        // delegation code at this block; the label-derived keys used here (and now in test/arcade) do not.
+        emit log_named_uint("cr02.addr(0xA11CE).codeLength", VM.addr(0xA11CE).code.length);
+        emit log_named_uint("cr02.addr(0xB0B).codeLength", VM.addr(0xB0B).code.length);
+        emit log_named_uint("cr02.labelKeys.codeLength", VM.addr(ADM_KEY).code.length + VM.addr(SCORE_KEY).code.length + VM.addr(REPLAY_KEY).code.length);
         _deploy();
         emit log_named_address("arcade", address(arcade));
+        // CR-01 on the real chain state: a permissive verifier cannot back a ledger for real IMD.
+        PermissiveVerifier pv = new PermissiveVerifier();
+        VM.expectRevert(RunArcade.VerifierIdentity.selector);
+        new RunArcade(RunVerifier(address(pv)), VM.addr(ADM_KEY), VM.addr(SCORE_KEY), VM.addr(REPLAY_KEY), tok);
+        emit log_named_uint("cr01.permissiveVerifierRejected", 1);
         uint256 epoch = arcade.currentEpoch();
         VM.prank(HOLDER);
         require(tok.transfer(alice, 16 * E), "fund alice");
