@@ -3,7 +3,7 @@
   --black: #050805;
   --panel: #0b120b;
   --green: #39ff14;
-  --green-dim: #1d7a0c;
+  --green-dim: #3fae2a; /* >=4.5:1 on --black and --panel for text (was #1d7a0c, 3.7:1) */
   --gold: #ffd23f;
   --red: #ff3355;
   --text: #e8ffe0;

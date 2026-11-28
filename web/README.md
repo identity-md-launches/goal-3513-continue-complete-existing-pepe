@@ -1,13 +1,47 @@
-# PEPE RUN — free practice view (`web/`)
+# PEPE RUN — browser application (`web/`)
 
-**RUN. SURVIVE. WIN.** This is the playable free-practice page. Nothing on it needs a wallet or IMD.
-Paid play, skins and Royal are only placeholders here (a disabled "coming soon" panel) until the wallet and contract items wire them in.
+**RUN. SURVIVE. WIN.** Free practice always works with no wallet, no IMD and no configuration.
+The same page carries the paid-play panels (wallet, 1 IMD jackpot entry, shop of 20 permanent 5 IMD skins, 10 IMD weekly Royal,
+finalized inventory, verified ranking, jackpot + countdown, Hall of Fame, achievements, profile/share, swap). They are wired to the
+real modules (`web/js/chain`, `web/js/swap`, `services/projections` routes) and stay **disabled** until a verified deployment,
+an API origin and the server's security / infrastructure / legal gates are all live; missing pieces read "Not connected".
+
+Every purchase: 50% weekly jackpot · 25% to `0x000000000000000000000000000000000000dEaD` (**25% leaves circulation; totalSupply unchanged**) ·
+25% developer `0x83027AD9d0D5374335086c539dADD1db983441B0`. Royal gives one revive per run for the current week only, expires at week close,
+is not retroactive, and is a real advantage in the paid ranking. Scores count only after independent replay + score signer attestation
+before the week deadline and a finalized block; settlement is permissionless (bots may trigger it, none can pick the winner).
+
+## Operator settings (index.html `<meta>`)
+
+| Meta | Meaning |
+| --- | --- |
+| `peperun-api` | https origin of `services/api` (empty = not connected). Add the same origin to the CSP `connect-src`. |
+| `peperun-deployment` | same-origin path of the deployment descriptor (`../deployments/chain-1.json`; all-null today → paid refused). |
+
+CSP (meta): `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'`.
+Serve with the equivalent HTTP header plus `frame-ancestors 'none'` (meta cannot carry it).
+
+## App modules (`web/js/app/`)
+
+| Module | Exports |
+| --- | --- |
+| `ui.mjs` | `mountApp({doc,win,fetch,nav,records,achievements,session,now})` → `{state,refresh,buy,close}`, `NOT_CONNECTED` |
+| `gate.mjs` | `paidGate({apiConfigured,walletStatus,readiness})`, `reasonText` |
+| `catalog.mjs` | `SKINS`, `PERMANENT_SKINS` (20), `PRICES_IMD`, `DISCLOSURES`, `ownedView(inventory)` |
+| `week.mjs` | `weekOf`, `countdown`, `formatCountdown` (Sunday 20:00 UTC weeks, entries close 19:30) |
+| `config.mjs` | `readSiteConfig(doc)` |
+| `projections.mjs` | `createProjectionClient({base,fetch}).read(op, body)` |
+| `share.mjs` | `shareText`, `share` |
+
+`storage.mjs` also exports `PracticeAchievements` (key `peperun.achievements.v1`) and `validRun`; every stored record is re-validated on load.
+Check: `node web/tests/app/check.mjs`.
 
 ## Files
 
 | Path | Role |
 | --- | --- |
 | `web/index.html` | Entry point. Headline, slogan, HUD, playfield canvas, **Play practice**, touch pad, practice ranking |
+| `web/css/app.css` | Site panels, reduced-motion override |
 | `web/css/practice.css` | Mobile-first black / neon green / gold pixel arcade styles |
 | `web/js/main.mjs` | Boot: loads `../game/engine.mjs` (relative to the page), media, wires DOM, loop, pause |
 | `web/js/session.mjs` | Fixed 60 Hz stepping (`createRun(seed,false)` / `stepRun(state,mask)`), interpolation, pause/countdown, death, replay |

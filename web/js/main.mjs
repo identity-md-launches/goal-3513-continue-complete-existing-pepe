@@ -3,7 +3,9 @@
 
 import { ControlState, bindControls } from './controls.mjs';
 import { hudState, formatMeters, formatTime } from './hud.mjs';
-import { PracticeRecords } from './storage.mjs';
+import { PracticeRecords, PracticeAchievements } from './storage.mjs';
+import { mountApp } from './app/ui.mjs';
+import { practiceTerminal } from '../../shared/achievements/index.mjs';
 import { PracticeSession } from './session.mjs';
 import { Renderer, loadSprites } from './render.mjs';
 import { GameAudio } from './audio.mjs';
@@ -38,6 +40,8 @@ async function boot() {
 
   const controls = new ControlState();
   const records = new PracticeRecords();
+  const achievements = new PracticeAchievements();
+  let app = null;
   const audio = new GameAudio(import.meta.url);
   const meter = new FrameMeter();
   const showPerf = new URLSearchParams(location.search).has('perf');
@@ -53,6 +57,8 @@ async function boot() {
       } else if (type === 'death') {
         audio.stopMusic(); audio.cue(d.newBest ? 'best' : 'death');
         renderRanking(d.rank);
+        try { const fresh = achievements.record(practiceTerminal(session.run, 'death')); if (fresh.length) el.status.textContent = 'Achievement unlocked: ' + fresh.join(', '); } catch { /* not terminal */ }
+        app?.refresh();
         if (navigator.vibrate) try { navigator.vibrate(60); } catch { /* ignore */ }
       } else if (type === 'pause') audio.stopMusic();
       else if (type === 'resume') audio.playMusic();
@@ -125,7 +131,7 @@ async function boot() {
     controls.release('canvas:' + e.pointerId);
   });
   el.reset.addEventListener('click', () => {
-    if (confirm('Delete your local practice best and ranking?')) { records.reset(); session.result = null; renderRanking(); lastHudKey = ''; }
+    if (confirm('Delete your local practice best and ranking?')) { records.reset(); achievements.reset(); app?.refresh(); session.result = null; renderRanking(); lastHudKey = ''; }
   });
 
   async function toggleSound() {
@@ -160,6 +166,7 @@ async function boot() {
   }
   renderRanking();
   updateHud();
+  try { app = mountApp({ records, achievements, session }); } catch (err) { console.error('site panels failed', err); }
   requestAnimationFrame(frame);
 
   globalThis.peperunPerf = {
