@@ -1,181 +1,321 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
-import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { SessionStore, canonicalJSON, purchaseKey } from '../index.mjs';
-// Synthetic test fixtures only; production requires the deployed purchase contract.
-const hash = c => '0x' + c.repeat(64);
-const wallet = '0x' + 'a'.repeat(40);
-const contract = '0x' + 'b'.repeat(40);
-const options = { purchaseContract: contract, graceMs: 1000, leaseMs: 100 };
-const purchase = (n = 0) => ({ chainId: 1, contract, txHash: hash('1'), logIndex: n, blockHash: hash('2'), blockNumber: 100, wallet, epoch: '7', royal: true, royalEvidence: { epoch: '7', blockHash: hash('2') }, finality: { tag: 'finalized', blockNumber: 110, blockHash: hash('3') } });
-const claim = (n = 0, id = 'run') => ({ entryKey: purchaseKey(purchase(n)), sessionId: id, wallet, epoch: '7', seedCommitment: hash('4'), rulesVersion: 'runner-v1', initialCheckpoint: { distanceMm: 0, lives: 2 } });
-const input = { seq: 1, tick: 1, action: 'jump' };
-const error = code => e => e.code === code;
-function fixture(t) {
-  mkdirSync('test/scratch', { recursive: true });
-  const dir = mkdtempSync('test/scratch/session-store-');
-  const path = join(dir, 'paid.sqlite');
-  let now = 1000;
-  let store = new SessionStore(path, { ...options, clock: () => now });
-  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { path, get s() { return store; }, time(v) { now = v; }, restart() { store.close(); store = new SessionStore(path, { ...options, clock: () => now }); }, run() { store.registerPurchase(purchase()); return store.claim(claim()); } };
+import { canonicalJSON, SessionStore } from '../index.mjs';
+import { witnessBeforeClientAck, witnessTerminal } from '../../protocol/witness.mjs';
+import { advanceInputChain, attest, commit, domain, error, facts, finish, fixture, hash, input,
+  inputReceipt, options, roles, scored, signature, stepRun, terminalReceipt, wallet } from './fixtures.mjs';
+
+async function simultaneous(path, action, calls) {
+  const barrier = new SharedArrayBuffer(4), flag = new Int32Array(barrier);
+  const workers = calls.map(args => {
+    const worker = new Worker(new URL('./score-worker.mjs', import.meta.url),
+      { workerData: { path, options, action, args, barrier } });
+    let onReady;
+    const ready = new Promise(resolve => { onReady = resolve; });
+    const outcome = new Promise((resolve, reject) => {
+      worker.on('error', reject);
+      worker.on('exit', code => { if (code) reject(new Error(`Worker exit ${code}`)); });
+      worker.on('message', msg => { if (msg.ready) onReady(); else resolve(msg); });
+    });
+    return { worker, ready, outcome };
+  });
+  try {
+    await Promise.race([
+      Promise.all(workers.map(w => w.ready)),
+      ...workers.map(w => w.outcome.then(() => { throw new Error('Worker returned before release'); })),
+    ]);
+    Atomics.store(flag, 0, 1);
+    Atomics.notify(flag, 0, workers.length);
+    return await Promise.all(workers.map(w => w.outcome));
+  } finally {
+    await Promise.all(workers.map(w => w.worker.terminate()));
+  }
 }
-test('restart preserves purchase, Royal, ordered inputs, checkpoint and terminal evidence', t => {
-  const f = fixture(t); f.run();
-  f.s.appendInputs('run', 1, [input]);
-  f.s.checkpoint('run','ack-1',{ generation:1, tick:1, seq:1, checkpoint:{ distanceMm:100, lives:2 } });
-  const before = f.s.exportEvidence('run'); f.restart();
-  assert.deepEqual(f.s.exportEvidence('run'), before);
-  assert.equal(f.s.getSession('run').royal, true);
-  const final = f.s.finish('run','finish',{ generation:1,distanceMm:100,reason:'collision',evidence:{ collisionTick:1 } });
-  assert.equal(final.state,'finished');
-  const transcript = f.s.exportEvidence('run');
-  const hasher = createHash('sha256').update(canonicalJSON(transcript.replayHeader,524288)+'\n');
-  for (const i of transcript.inputs) hasher.update(canonicalJSON(i)+'\n');
-  assert.equal(final.replay_digest,'0x'+hasher.digest('hex'));
-  f.restart(); assert.equal(f.s.getSession('run').replay_digest,final.replay_digest);
-});
-test('duplicate purchases and claims cannot mutate or reuse an entry', t => {
-  const f = fixture(t); f.run();
-  assert.equal(f.s.registerPurchase(purchase()).entry_key,claim().entryKey);
-  assert.equal(f.s.claim(claim()).id,'run');
-  assert.throws(()=>f.s.claim(claim(0,'other')),error('ENTRY_USED'));
-  assert.throws(()=>f.s.claim({...claim(),rulesVersion:'v2'}),error('CLAIM_CONFLICT'));
-  assert.throws(()=>f.s.registerPurchase({...purchase(),blockHash:hash('9')}),error('PURCHASE_CONFLICT'));
-  assert.throws(()=>f.s.registerPurchase({...purchase(),royal:false}),error('PURCHASE_CONFLICT'));
-  assert.throws(()=>f.s.registerPurchase({...purchase(),chainId:2}),error('WRONG_CHAIN'));
-  assert.throws(()=>f.s.registerPurchase({...purchase(),contract:wallet}),error('WRONG_CONTRACT'));
-  assert.throws(()=>f.s.registerPurchase({...purchase(),finality:{tag:'confirmed'}}),error('FINALITY_REQUIRED'));
-});
-test('two workers concurrently claim one entry: exactly one durable winner', async t => {
-  const f = fixture(t); f.s.registerPurchase(purchase());
-  const barrier = new SharedArrayBuffer(4);
-  const workers = ['left','right'].map(id => new Worker(new URL('./claim-worker.mjs',import.meta.url), { workerData:{ path:f.path,options,claim:claim(0,id),barrier } }));
-  const outcomes = workers.map(w => new Promise((resolve,reject) => {
-    w.on('error',reject); w.on('message',m => { if (!m.ready) resolve(m); });
-  }));
-  await Promise.all(workers.map(w => new Promise((resolve,reject) => { w.on('message',m => {if(m.ready)resolve();}); w.on('error',reject); })));
-  Atomics.store(new Int32Array(barrier),0,1); Atomics.notify(new Int32Array(barrier),0,2);
-  const results = await Promise.all(outcomes);
-  await Promise.all(workers.map(w => new Promise(resolve => { if(w.threadId === -1) resolve(); else w.on('exit',resolve); })));
-  assert.equal(results.filter(x=>x.session).length,1);
-  assert.equal(results.filter(x=>x.code==='ENTRY_USED').length,1);
-  f.restart(); assert.equal(f.s.getSession(results.find(x=>x.session).session).entry_key,claim().entryKey);
-});
-test('duplicate inputs, gaps, conflicts, batch rollback and no rewind', t => {
-  const f = fixture(t); f.run();
-  f.s.appendInputs('run',1,[input]); f.s.appendInputs('run',1,[input]);
-  assert.equal(f.s.exportEvidence('run').inputs.length,1);
-  assert.throws(()=>f.s.appendInputs('run',1,[{...input,action:'duck_start'}]),error('INPUT_CONFLICT'));
-  assert.throws(()=>f.s.appendInputs('run',1,[{seq:2,tick:2,action:'jump'},{seq:4,tick:3,action:'jump'}]),error('INPUT_ORDER'));
-  assert.equal(f.s.exportEvidence('run').inputs.length,1);
-  const payload = {generation:1,tick:1,seq:1,checkpoint:{x:1}};
-  const response = f.s.checkpoint('run','ack',payload);
-  assert.deepEqual(f.s.checkpoint('run','ack',payload),response);
-  assert.throws(()=>f.s.checkpoint('run','ack',{...payload,tick:2}),error('IDEMPOTENCY_CONFLICT'));
-  assert.throws(()=>f.s.checkpoint('run','rewind',{...payload,tick:0}),error('ACK_ORDER'));
-  assert.throws(()=>f.s.appendInputs('run',1,[{seq:2,tick:1,action:'jump'}]),error('INPUT_ORDER'));
-  assert.throws(()=>f.s.checkpoint('run','rewrite',{...payload,checkpoint:{x:2}}),error('CHECKPOINT_CONFLICT'));
-});
-test('one reconnect preserves progress, fences old writers and cannot extend grace', t => {
-  const f = fixture(t); f.run(); f.s.appendInputs('run',1,[input]);
-  f.s.checkpoint('run','ack',{generation:1,tick:1,seq:1,checkpoint:{x:20}});
-  f.time(1050); const d = f.s.disconnect('run','disc',{generation:1});
-  f.time(1500); assert.equal(f.s.disconnect('run','disc2',{generation:1}).grace_deadline,d.grace_deadline);
-  f.restart(); const r = f.s.reconnect('run','reconnect',{wallet,generation:1});
-  assert.equal(r.id,'run'); assert.equal(r.ack_tick,1); assert.deepEqual(r.checkpoint,{x:20}); assert.equal(r.generation,2);
-  assert.deepEqual(f.s.reconnect('run','reconnect',{wallet,generation:1}),r);
-  assert.throws(()=>f.s.appendInputs('run',1,[{seq:2,tick:2,action:'jump'}]),error('STALE_GENERATION'));
-  f.s.appendInputs('run',2,[{seq:2,tick:2,action:'jump'}]);
-  assert.equal(f.s.disconnect('run','second',{generation:2}).state,'expired');
-});
-test('disconnect expires at exact boundary and expiry survives restart', t => {
-  const f = fixture(t); f.run(); f.s.disconnect('run','disc',{generation:1});
-  f.time(2000); assert.equal(f.s.reconnect('run','late',{wallet,generation:1}).state,'expired');
-  const digest = f.s.getSession('run').replay_digest;
-  f.restart(); assert.equal(f.s.getSession('run').state,'expired');
-  assert.equal(f.s.getSession('run').replay_digest,digest);
-  assert.throws(()=>f.s.appendInputs('run',1,[input]),error('NOT_ACTIVE'));
-});
-test('crash uses persisted lease deadline, not restart time; sweeper is idempotent', t => {
-  const f = fixture(t); f.run(); f.time(4000); f.restart();
-  const due = f.s.expireDue(); assert.equal(due[0].state,'expired');
-  assert.equal(due[0].grace_deadline,2100);
-  assert.deepEqual(f.s.expireDue(),[]);
-});
-test('crash within grace recovers same run and pending inputs', t => {
-  const f = fixture(t); f.run(); f.s.appendInputs('run',1,[input]); f.time(1200); f.restart();
-  assert.throws(()=>f.s.appendInputs('run',1,[{seq:2,tick:2,action:'jump'}]),error('LEASE_EXPIRED'));
-  const r = f.s.reconnect('run','recovery',{wallet,generation:1});
-  assert.equal(r.state,'active'); assert.equal(r.ack_seq,0); assert.equal(r.last_seq,1);
-  f.s.checkpoint('run','recovered-ack',{generation:2,tick:1,seq:1,checkpoint:{x:1}});
-});
-test('finished retries, independent attestation, disputes and post-finality reorg', t => {
-  const f = fixture(t); f.run();
-  const payload = {generation:1,distanceMm:0,reason:'collision',evidence:{}};
-  const finished = f.s.finish('run','finish',payload);
-  assert.deepEqual(f.s.finish('run','finish',payload),finished);
-  assert.equal(f.s.isEligible('run'),false);
-  const a = { decision:'accepted',replayDigest:finished.replay_digest,verifierId:'test-verifier',signature:'test-only-signature',evidence:{ verified:true } };
-  assert.throws(()=>f.s.recordAttestation('run',{...a,replayDigest:hash('9')}),error('NOT_ATTESTABLE'));
-  f.s.recordAttestation('run',a); f.s.recordAttestation('run',a); assert.equal(f.s.isEligible('run'),true);
-  assert.throws(()=>f.s.recordAttestation('run',{...a,decision:'rejected'}),error('ATTESTATION_CONFLICT'));
-  f.s.openDispute('run','case-1',{reason:'challenge'}); assert.equal(f.s.isEligible('run'),false);
-  f.s.openDispute('run','case-1',{reason:'challenge'});
-  f.s.markReorg(claim().entryKey,{reason:'canonical block changed'}); f.s.markReorg(claim().entryKey,{});
-  assert.equal(f.s.getSession('run').attestation_status,'revoked');
-  assert.equal(f.s.getSession('run').replay_digest,finished.replay_digest);
-  assert.throws(()=>f.s.claim(claim(0,'new')),error('REORGED'));
-  assert.throws(()=>f.s.registerPurchase(purchase()),error('REORGED'));
-  f.restart(); const e = f.s.exportEvidence('run');
-  assert.equal(e.attestation.decision,'accepted'); assert.equal(e.disputes.length,1); assert.equal(e.purchase.status,'reorged');
-});
-test('active reorg invalidates without freeing paid entry', t => {
-  const f = fixture(t); f.run(); f.s.markReorg(claim().entryKey,{cause:'reorg'});
-  assert.equal(f.s.getSession('run').state,'invalidated');
-  assert.throws(()=>f.s.appendInputs('run',1,[input]),error('NOT_ACTIVE'));
-});
-test('policy mismatch and malformed data fail closed', t => {
-  const f = fixture(t); f.run();
-  assert.throws(()=>new SessionStore(f.path,{...options,graceMs:2000}),error('POLICY_MISMATCH'));
-  assert.throws(()=>f.s.claim({...claim(),epoch:7}),error('INVALID_ARGUMENT'));
-  assert.throws(()=>canonicalJSON({bad:undefined}),error('INVALID_JSON'));
-  assert.throws(()=>canonicalJSON({bad:NaN}),error('INVALID_JSON'));
-});
-test('clock rollback does not move a committed grace deadline', t => {
-  const f = fixture(t); f.run(); f.time(1050); f.s.disconnect('run','disc',{generation:1});
-  f.time(900); f.restart();
-  assert.equal(f.s.getSession('run').grace_deadline,2050);
-  const r = f.s.reconnect('run','retry',{wallet,generation:1}); assert.equal(r.updated_at,1050);
+
+test('finalized purchase and seed binding reject untrusted promotions and rerolls', t => {
+  const f = fixture(t), run = facts();
+  const readOnly = new SessionStore(f.path, options);
+  assert.throws(() => readOnly.registerPurchase(run.purchase), error('PROOF_REQUIRED'));
+  readOnly.close();
+  assert.throws(() => f.s.claim(run.claim), error('PURCHASE_NOT_FOUND'));
+  assert.throws(() => f.s.registerPurchase({ ...run.purchase, finality: { tag: 'latest' } }), error('FINALITY_REQUIRED'));
+  f.run();
+  assert.throws(() => f.s.registerPurchase({ ...run.purchase, logIndex: 22 }), error('ENTRY_USED'));
+  assert.throws(() => f.s.registerPurchase({ ...run.purchase, royal: false }), error('PURCHASE_CONFLICT'));
+  assert.throws(() => f.s.claim({ ...run.claim, sessionId: hash('8') }), error('PROTOCOL_MISMATCH'));
+  assert.throws(() => f.s.claim({ ...run.claim, seedCommitment: hash('7') }), error('PURCHASE_MISMATCH'));
+  assert.throws(() => f.s.claim({ ...run.claim, seedEvidence: { ...run.claim.seedEvidence, seed: hash('f') } }), error('SEED_EVIDENCE_MISMATCH'));
+  f.restart();
+  assert.equal(f.s.claim(run.claim).royal, true);
 });
 
-test('abrupt process termination retains committed ACK and rolls back unfinished transaction', t => {
-  const f = fixture(t); f.run();
-  for (const mode of ['committed','uncommitted']) {
-    const result = spawnSync('node',[fileURLToPath(new URL('./crash-worker.mjs',import.meta.url)),f.path,mode],{timeout:10000});
-    assert.equal(result.status,0,`crash fixture ${mode} failed`);
+test('claim has one row across independent concurrent writers and identical retries', async t => {
+  const f = fixture(t), run = facts();
+  f.s.registerPurchase(run.purchase);
+  const results = await simultaneous(f.path, 'claim', [[run.claim], [run.claim]]);
+  for (const result of results) assert.equal(result.value?.id, run.id, result.message);
+  const db = new DatabaseSync(f.path);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM sessions').get().n, 1);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM events WHERE kind='claimed'").get().n, 1);
+  db.close();
+});
+
+test('durable stage, witness ACK and seal implement the protocol callbacks across restarts', async t => {
+  const f = fixture(t), run = f.run();
+  const initial = f.s.inputProgress(run.id);
+  const staged = f.s.stageInputs(run.id, 1, [input]);
+  assert.throws(() => f.s.stageInputs(run.id, 1, [{ ...input, action: 'duck_start' }]), error('INPUT_CONFLICT'));
+  assert.throws(() => f.s.appendInputs(run.id, 1, [input]), error('WITNESS_REQUIRED'));
+  assert.throws(() => f.s.finish(run.id, 'finish', { generation: 1, reason: 'forfeit', evidence: {} }), error('WITNESS_PENDING'));
+  assert.equal(f.s.getSession(run.id).last_seq, 0);
+  f.restart();
+  assert.deepEqual(f.s.inputProgress(run.id).staged, staged);
+  f.block('witness-inputs');
+  assert.throws(() => f.s.commitInputs(run.id, 1, inputReceipt(staged)), error('PROOF_REQUIRED'));
+  f.block(null);
+  await assert.rejects(witnessBeforeClientAck({ ...initial, events: [input],
+    witness: { append: async request => ({ ...inputReceipt(request).witnessAck, root: hash('e') }) },
+    commit: record => f.s.commitInputs(run.id, 1, record) }), error('WITNESS_CONFLICT'));
+  const ack = await witnessBeforeClientAck({ ...initial, events: [input],
+    witness: { append: async request => { assert.deepEqual(request, staged); return inputReceipt(request).witnessAck; } },
+    commit: record => f.s.commitInputs(run.id, 1, record) });
+  assert.deepEqual(ack.cursor, advanceInputChain(initial.cursor, [input]));
+  assert.deepEqual(f.s.commitInputs(run.id, 1, inputReceipt(staged)), inputReceipt(staged));
+  f.restart();
+  assert.deepEqual(f.s.inputProgress(run.id).cursor, ack.cursor);
+
+  const state = stepRun(run.checkpoint, 0);
+  f.s.checkpoint(run.id, 'c1', { generation: 1, tick: 1, seq: 0, checkpoint: state });
+  const payload = { generation: 1, reason: 'forfeit', evidence: {} };
+  const sealed = f.s.finish(run.id, 'finish', payload);
+  const { score, request } = scored(run, sealed);
+  assert.throws(() => f.s.claimScore(roles[0], request, score), error('NOT_ATTESTABLE'));
+  assert.equal(sealed.terminal.appliedSeq, 0);
+  assert.equal(sealed.terminal.lastSeq, 1);
+  f.restart();
+  assert.deepEqual(f.s.finish(run.id, 'finish', payload), sealed);
+  f.block('witness-terminal');
+  assert.throws(() => f.s.commitTerminal(run.id, 1, terminalReceipt(sealed)), error('PROOF_REQUIRED'));
+  f.block(null);
+  await witnessTerminal({ ...sealed, witness: { seal: async request => terminalReceipt(request).witnessAck },
+    commit: record => f.s.commitTerminal(run.id, 1, record) });
+  const evidence = f.s.exportEvidence(run.id);
+  assert.deepEqual(evidence.witness.terminalReceipt, terminalReceipt(sealed));
+  assert.deepEqual(evidence.witness.receipts, [inputReceipt(staged)]);
+  const digest = createHash('sha256').update(canonicalJSON(evidence.replayHeader, 524288) + '\n');
+  for (const event of evidence.inputs) digest.update(canonicalJSON(event) + '\n');
+  assert.equal(sealed.terminal.replayHash, '0x' + digest.digest('hex'));
+});
+
+test('checkpoint sequence is the applied prefix and tick refers to next engine tick', t => {
+  const f = fixture(t), run = f.run();
+  commit(f.s, run.id, [input]);
+  const first = stepRun(run.checkpoint, 0), second = stepRun(first, 1);
+  assert.throws(() => f.s.checkpoint(run.id, 'future', { generation: 1, tick: 1, seq: 1, checkpoint: first }), error('ACK_ORDER'));
+  assert.throws(() => f.s.checkpoint(run.id, 'skip', { generation: 1, tick: 2, seq: 0, checkpoint: second }), error('ACK_ORDER'));
+  const c = { generation: 1, tick: 2, seq: 1, checkpoint: second };
+  const ack = f.s.checkpoint(run.id, 'valid', c);
+  assert.equal(ack.ackSeq, 1);
+  assert.deepEqual(f.s.checkpoint(run.id, 'valid', c), ack);
+  assert.throws(() => f.s.checkpoint(run.id, 'valid', { ...c, seq: 0 }), error('IDEMPOTENCY_CONFLICT'));
+  assert.throws(() => f.s.stageInputs(run.id, 1, [{ seq: 2, tick: 1, action: 'jump_end' }]), error('INPUT_ORDER'));
+});
+
+test('different score digests race once per role and stay reserved after restart', async t => {
+  const f = fixture(t), run = f.run(), manifest = finish(f.s, run);
+  const claims = ['2000', '2001'].map(expiry => scored(run, manifest, expiry));
+  const results = await simultaneous(f.path, 'claimScore',
+    claims.map(({ request, score }) => [roles[0], request, score]));
+  assert.equal(results.filter(result => result.value).length, 1);
+  assert.equal(results.filter(result => result.code === 'SCORE_CONFLICT').length, 1);
+  f.restart();
+  const winning = claims[results.findIndex(result => result.value)];
+  const losing = claims.find(item => item !== winning);
+  const retries = await simultaneous(f.path, 'claimScore', Array.from({ length: 2 }, () => [roles[0], winning.request, winning.score]));
+  assert.ok(retries.every(result => result.value?.digest === winning.request.digest));
+  assert.throws(() => f.s.claimScore(roles[0], losing.request, losing.score), error('SCORE_CONFLICT'));
+  assert.throws(() => f.s.claimScore(roles[1], winning.request, { ...winning.score, distanceMeters: '5' }), error('SCORE_CONFLICT'));
+  assert.throws(() => f.s.claimScore(roles[1], { ...winning.request, domainSeparator: hash('0') }, winning.score), error('SCORE_CONFLICT'));
+  f.block('score');
+  assert.throws(() => f.s.claimScore(roles[1], winning.request, winning.score), error('PROOF_REQUIRED'));
+  f.block(null);
+  assert.deepEqual(f.s.claimScore(roles[1], winning.request, winning.score), winning.request);
+  const record = { role: roles[0], signer: wallet, digest: winning.request.digest, signature };
+  f.block('attestation');
+  assert.throws(() => f.s.recordAttestation(run.id, record), error('PROOF_REQUIRED'));
+  f.block(null);
+  assert.deepEqual(f.s.recordAttestation(run.id, record), f.s.recordAttestation(run.id, record));
+  assert.throws(() => f.s.recordAttestation(run.id, { ...record, role: roles[1] }), error('ATTESTATION_CONFLICT'));
+  assert.equal(f.s.isEligible(run.id), false);
+  f.s.recordAttestation(run.id, { ...record, role: roles[1], signer: domain.ledger });
+  const attested = f.s.readAttestations(run.id);
+  assert.equal(attested.eligible, true);
+  assert.deepEqual(attested.scores.map(row => row.score), [winning.score, winning.score]);
+});
+
+test('corruption of an input, receipt or manifest blocks export and signing', t => {
+  const f = fixture(t), run = f.run();
+  commit(f.s, run.id, [input]);
+  const terminal = finish(f.s, run), { request, score } = scored(run, terminal);
+  const db = new DatabaseSync(f.path);
+  t.after(() => db.close());
+  const tryCorruption = (table, field, replacement) => {
+    const previous = db.prepare(`SELECT ${field} AS value FROM ${table} WHERE session_id=?`).get(run.id).value;
+    const update = db.prepare(`UPDATE ${table} SET ${field}=? WHERE session_id=?`);
+    update.run(replacement, run.id);
+    assert.throws(() => f.s.exportEvidence(run.id), error('CORRUPT_EVIDENCE'));
+    assert.throws(() => f.s.claimScore(roles[0], request, score), error('CORRUPT_EVIDENCE'));
+    update.run(previous, run.id);
+  };
+  tryCorruption('inputs', 'action', 'duck_start');
+  tryCorruption('inputs', 'link_root', hash('0'));
+  tryCorruption('witness_receipts', 'receipt', 'broken');
+  tryCorruption('run_protocol', 'terminal_root', hash('0'));
+  tryCorruption('run_protocol', 'terminal_receipt', '{}');
+  const result = f.s.claimScore(roles[0], request, score);
+  assert.deepEqual(result, request);
+});
+
+test('weekly ranking uses verified meters and numeric entry-ID ties; reorg revokes without deleting proof', t => {
+  const f = fixture(t), highId = f.run('10'), lowId = f.run('2'), disputed = f.run('3');
+  for (const run of [highId, lowId, disputed]) attest(f.s, run, finish(f.s, run));
+  f.s.openDispute(disputed.id, 'hold', {});
+  assert.deepEqual(f.s.weeklyRankings('7', { limit: 1 }).map(x => x.entry_id), ['2']);
+  assert.deepEqual(f.s.weeklyRankings('7', { after: { entryId: '2', distanceM: 0 } }).map(x => x.entry_id), ['10']);
+  f.s.markReorg(lowId.claim.entryKey, { reason: 'finalized ancestor replaced' });
+  f.restart();
+  assert.equal(f.s.readAttestations(lowId.id).eligible, false);
+  assert.equal(f.s.readAttestations(lowId.id).scores.length, 2);
+  assert.deepEqual(f.s.weeklyRankings('7').map(x => x.entry_id), ['10']);
+  assert.throws(() => f.s.registerPurchase(lowId.purchase), error('REORGED'));
+  const faster = f.run('23');
+  let engine = faster.checkpoint;
+  for (let tick = 0; tick < 20; tick++) engine = stepRun(engine, 0);
+  f.s.checkpoint(faster.id, 'distance', { generation: 1, tick: 20, seq: 0, checkpoint: engine });
+  attest(f.s, faster, finish(f.s, faster));
+  assert.deepEqual(f.s.weeklyRankings('7').map(x => x.entry_id), ['23', '10']);
+  const active = f.run('4');
+  f.s.markReorg(active.claim.entryKey, {});
+  assert.equal(f.s.getSession(active.id).state, 'invalidated');
+  const orphan = facts('5');
+  f.s.markReorg(orphan.claim.entryKey, {});
+  assert.throws(() => f.s.registerPurchase(orphan.purchase), error('REORGED'));
+  assert.throws(() => f.s.claim(orphan.claim), error('PURCHASE_NOT_FOUND'));
+  const page = f.s.listTerminalRuns({ limit: 1 });
+  assert.equal(page.length, 1);
+  assert.equal(f.s.listTerminalRuns({ after: { at: page[0].terminal_at, id: page[0].id } }).length, 3);
+});
+
+test('supervisor recovery fences old writers without consuming a player reconnect', t => {
+  const f = fixture(t), run = f.run();
+  const staged = f.s.stageInputs(run.id, 1, [input]);
+  assert.throws(() => f.s.recover(run.id, 'live', { generation: 1 }), error('LEASE_ACTIVE'));
+  f.time(1100); f.restart();
+  assert.throws(() => f.s.reconnect(run.id, 'player', { wallet, generation: 1 }), error('NOT_DISCONNECTED'));
+  assert.throws(() => f.s.disconnect(run.id, 'late', { generation: 1 }), error('LEASE_EXPIRED'));
+  assert.deepEqual(f.s.expireDue(), []);
+  const recovery = f.s.recover(run.id, 'recover', { generation: 1 });
+  assert.deepEqual(recovery, { generation: 2 });
+  assert.deepEqual(f.s.recover(run.id, 'recover', { generation: 1 }), recovery);
+  assert.equal(f.s.getSession(run.id).reconnect_used, false);
+  assert.throws(() => f.s.commitInputs(run.id, 1, inputReceipt(staged)), error('STALE_GENERATION'));
+  f.s.commitInputs(run.id, 2, inputReceipt(staged));
+  f.s.disconnect(run.id, 'disconnect', { generation: 2 });
+  assert.throws(() => f.s.recover(run.id, 'offline', { generation: 2 }), error('NOT_ACTIVE'));
+  assert.throws(() => f.s.reconnect(run.id, 'bad-owner', { wallet: domain.ledger, generation: 2 }), error('WALLET_MISMATCH'));
+  assert.equal(f.s.reconnect(run.id, 'one-reconnect', { wallet, generation: 2 }).generation, 3);
+  f.time(1200);
+  assert.equal(f.s.recover(run.id, 'again', { generation: 3 }).generation, 4);
+  assert.equal(f.s.getSession(run.id).reconnect_used, true);
+  assert.equal(f.s.disconnect(run.id, 'second-disconnect', { generation: 4 }).state, 'expired');
+  const late = f.run('8');
+  f.time(2300); f.restart();
+  assert.throws(() => f.s.recover(late.id, 'too-late', { generation: 1 }), error('RECOVERY_EXPIRED'));
+  assert.equal(f.s.expireDue()[0].id, late.id);
+  assert.deepEqual(f.s.expireDue(), []);
+});
+
+test('committed state survives process exit; uncommitted changes are discarded', t => {
+  const f = fixture(t), run = f.run();
+  const path = fileURLToPath(new URL('./crash-worker.mjs', import.meta.url));
+  for (const mode of ['committed', 'uncommitted']) {
+    const child = spawnSync(process.execPath, [path, f.path, mode], { timeout: 10000 });
+    assert.equal(child.status, 0, child.stderr?.toString());
     f.restart();
-    const s = f.s.getSession('run');
-    assert.equal(s.ack_tick,1); assert.equal(s.ack_seq,1); assert.deepEqual(s.checkpoint,{x:42});
-    assert.equal(f.s.exportEvidence('run').inputs.length,1);
+    assert.equal(f.s.getSession(run.id).ack_tick, 1);
   }
 });
-test('acknowledgement cannot skip due inputs or acknowledge future inputs', t => {
-  const f = fixture(t); f.run();
-  f.s.appendInputs('run',1,[input,{seq:2,tick:2,action:'duck_start'}]);
-  assert.throws(()=>f.s.checkpoint('run','skip',{generation:1,tick:2,seq:1,checkpoint:{x:1}}),error('ACK_ORDER'));
-  assert.throws(()=>f.s.checkpoint('run','future',{generation:1,tick:1,seq:2,checkpoint:{x:1}}),error('ACK_ORDER'));
-  assert.throws(()=>f.s.finish('run','premature',{generation:1,distanceMm:0,reason:'collision',evidence:{}}),error('UNACKNOWLEDGED_INPUTS'));
-  assert.equal(f.s.getSession('run').ack_tick,0);
+
+test('checkpoint receipts have constant-size hashes and bounded archival protects unsettled evidence', t => {
+  const f = fixture(t), run = f.run();
+  const state = run.checkpoint;
+  let first;
+  for (let tick = 1, next = state; tick <= 75; tick++) {
+    next = stepRun(next, 0);
+    const payload = { generation: 1, tick, seq: 0, checkpoint: { engine: next, auxiliary: 'x'.repeat(16000) } };
+    const receipt = f.s.checkpoint(run.id, `ck-${tick}`, payload);
+    if (tick === 1) first = { receipt, payload };
+  }
+  assert.deepEqual(f.s.checkpoint(run.id, 'ck-1', first.payload), first.receipt);
+  finish(f.s, run);
+  const live = f.s.exportEvidence(run.id);
+  assert.equal(live.session.checkpoint.auxiliary.length, 16000);
+  const operations = live.operations.filter(op => op.kind === 'checkpoint');
+  assert.equal(operations.length, 75);
+  for (const op of operations) {
+    assert.equal(op.payload.length, 66);
+    assert.ok(op.response.length < 150);
+  }
+  assert.throws(() => f.s.prepareArchive(run.id), error('RETENTION_HOLD'));
+  assert.deepEqual(f.s.listArchiveCandidates('7'), []);
+  f.s.recordSettledEpoch('7', { finalized: true });
+  assert.deepEqual(f.s.listArchiveCandidates('7').map(row => row.id), [run.id]);
+  const archived = f.s.prepareArchive(run.id);
+  assert.throws(() => f.s.pruneArchivedOperations(run.id, hash('0')), error('ARCHIVE_CONFLICT'));
+  assert.equal(f.s.pruneArchivedOperations(run.id, archived.digest, 5), 5);
+  f.restart();
+  assert.equal(f.s.exportEvidence(run.id).archiveDigest, archived.digest);
+  assert.throws(() => f.s.checkpoint(run.id, 'ck-1', first.payload), error('ARCHIVED'));
+  assert.throws(() => f.s.claim(run.claim), error('EPOCH_SETTLED'));
+  assert.equal(f.s.pruneArchivedOperations(run.id, archived.digest), 71);
+  assert.equal(f.s.exportEvidence(run.id).operations.length, 0);
+  assert.deepEqual(f.s.listArchiveCandidates('7'), []);
+  assert.deepEqual(f.s.exportEvidence(run.id).witness, archived.evidence.witness);
+  f.s.openDispute(run.id, 'hold', {});
+  assert.throws(() => f.s.pruneArchivedOperations(run.id, archived.digest), error('RETENTION_HOLD'));
 });
-test('wrong wallet reconnect cannot consume grace or mutate progress', t => {
-  const f = fixture(t); f.run(); f.s.disconnect('run','disc',{generation:1});
-  assert.throws(()=>f.s.reconnect('run','bad',{wallet:contract,generation:1}),error('WALLET_MISMATCH'));
-  assert.equal(f.s.getSession('run').reconnect_used,false);
-  assert.equal(f.s.reconnect('run','good',{wallet,generation:1}).state,'active');
+
+test('private signer journal persists before KMS and survives a KMS failure', async t => {
+  const { ScoreReservationStore } = await import('../index.mjs');
+  const { createScoreAuthorityAdapter } = await import('../../protocol/signer.mjs');
+  const f = fixture(t), run = f.run(), manifest = finish(f.s, run);
+  const { score, request } = scored(run, manifest);
+  const path = f.path + '.signer';
+  const config = { role: roles[0], domainSeparator: request.domainSeparator };
+  let journal = new ScoreReservationStore(path, config);
+  let calls = 0;
+  function signer() {
+    return createScoreAuthorityAdapter({ address: wallet, claimScore: journal.claimScore, signDigest: digest => {
+      assert.equal(digest, request.digest);
+      if (++calls === 1) throw new Error('KMS unavailable');
+      return signature;
+    } });
+  }
+  const signOptions = { terminalRoot: manifest.terminalRoot };
+  await assert.rejects(signer().signScore(domain, score, signOptions), /KMS unavailable/);
+  journal.close();
+  assert.throws(() => new ScoreReservationStore(path, { ...config, role: roles[1] }), error('POLICY_MISMATCH'));
+  journal = new ScoreReservationStore(path, config);
+  t.after(() => journal.close());
+  await assert.rejects(signer().signScore(domain, { ...score, expiry: '2001' }, signOptions), error('SCORE_CONFLICT'));
+  await assert.rejects(signer().signScore(domain, score, { terminalRoot: hash('a') }), error('SCORE_CONFLICT'));
+  assert.deepEqual(await signer().signScore(domain, score, signOptions), {
+    role: roles[0], address: wallet, digest: request.digest, signature,
+  });
+  assert.equal(calls, 2);
 });

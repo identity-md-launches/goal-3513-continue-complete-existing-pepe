@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { SessionStore, purchaseKey, SCHEMA_VERSION } from '../index.mjs';
@@ -20,7 +20,7 @@ function setup(t) {
   const opts = { purchaseContract: contract, graceMs: 1000, leaseMs: 50000, clock: () => now };
   return { path: join(dir, 'paid.sqlite'), opts, tick(v) { now = v; } };
 }
-test('v1 database migrates to v2 once, preserving legacy evidence and digests across restarts', t => {
+test('v1 database migrates to v3 once, preserving legacy evidence and digests across restarts', t => {
   const f = setup(t);
   const v1 = new V1Store(f.path, f.opts);
   v1.registerPurchase(purchase(0)); v1.claim(claim(0, 'legacy-finished'));
@@ -42,29 +42,53 @@ test('v1 database migrates to v2 once, preserving legacy evidence and digests ac
   db.close();
   assert.deepEqual(s.exportEvidence('legacy-finished'), beforeFinished);
   assert.deepEqual(s.exportEvidence('legacy-live'), beforeLive);
-  // Legacy session continues with explicit v2 events; old rows untouched.
-  s.appendInputs('legacy-live', 1, [{ seq: 2, tick: 20, action: 'jump_start' }, { seq: 3, tick: 32, action: 'jump_end' }]);
-  s.close(); s = new SessionStore(f.path, f.opts); // restart: migration does not run twice
-  assert.deepEqual(s.exportEvidence('legacy-live').inputs, [
-    { seq: 1, tick: 5, action: 'jump' }, { seq: 2, tick: 20, action: 'jump_start' }, { seq: 3, tick: 32, action: 'jump_end' }]);
+  assert.throws(() => s.checkpoint('legacy-live', 'blocked', { generation: 1, tick: 0, seq: 0, checkpoint: {} }),
+    e => e.code === 'LEGACY_SESSION_READ_ONLY');
+  assert.equal(s.isEligible('legacy-finished'), false);
+  s.close(); s = new SessionStore(f.path, f.opts);
+  assert.deepEqual(s.exportEvidence('legacy-live'), beforeLive);
   assert.deepEqual(s.exportEvidence('legacy-finished'), beforeFinished);
   assert.equal(s.getSession('legacy-finished').replay_digest, done.replay_digest);
-  assert.throws(() => s.appendInputs('legacy-live', 1, [{ seq: 4, tick: 40, action: 'hover' }]), e => e.code === 'INVALID_ARGUMENT');
   s.close();
 });
-test('fresh database is created at v2 and newer schemas are refused', t => {
+test('fresh database is created at v3 and newer schemas are refused', t => {
   const f = setup(t);
   const s = new SessionStore(f.path, f.opts);
-  s.registerPurchase(purchase(0)); s.claim(claim(0, 'fresh'));
-  s.appendInputs('fresh', 1, [{ seq: 1, tick: 3, action: 'jump_start' }, { seq: 2, tick: 9, action: 'jump_end' }]);
   s.close();
   const db = new DatabaseSync(f.path);
-  assert.equal(db.prepare('PRAGMA user_version').get().user_version, 2);
-  db.exec('PRAGMA user_version=3'); db.close();
+  assert.equal(db.prepare('PRAGMA user_version').get().user_version, SCHEMA_VERSION);
+  db.exec(`PRAGMA user_version=${SCHEMA_VERSION + 1}`); db.close();
   assert.throws(() => new SessionStore(f.path, f.opts), e => e.code === 'NEWER_SCHEMA');
 });
-test('v2 store refuses to be opened by the frozen v1 code', t => {
+test('v3 store refuses to be opened by the frozen v1 code', t => {
   const f = setup(t);
   new SessionStore(f.path, f.opts).close();
   assert.throws(() => new V1Store(f.path, f.opts), e => e.code === 'NEWER_SCHEMA');
+});
+
+
+test('v2 staged database keeps held events and never re-admits legacy purchases', async t => {
+  const { facts } = await import('./fixtures.mjs');
+  const f = setup(t);
+  const old = new V1Store(f.path, f.opts);
+  old.registerPurchase(purchase(1));
+  old.claim(claim(1, 'legacy-v2'));
+  old.close();
+  const db = new DatabaseSync(f.path);
+  db.exec('PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;');
+  db.exec(readFileSync(new URL('../migrations/002.sql', import.meta.url), 'utf8'));
+  db.exec(`INSERT INTO inputs VALUES ('legacy-v2',1,4,'jump_start'),
+    ('legacy-v2',2,9,'jump_end'); UPDATE sessions SET last_seq=2,last_input_tick=9;
+    PRAGMA user_version=2; COMMIT;`);
+  db.close();
+
+  const store = new SessionStore(f.path, { ...f.opts, authorize: () => true });
+  t.after(() => store.close());
+  const run = facts();
+  assert.deepEqual(store.exportEvidence('legacy-v2').inputs,
+    [{ seq: 1, tick: 4, action: 'jump_start' }, { seq: 2, tick: 9, action: 'jump_end' }]);
+  assert.throws(() => store.registerPurchase({ ...run.purchase, royal: false, royalEvidence: { none: true } }),
+    e => e.code === 'LEGACY_PURCHASE_READ_ONLY');
+  assert.throws(() => store.claim(run.claim), e => e.code === 'LEGACY_PURCHASE_READ_ONLY');
+  assert.deepEqual(store.expireDue(), []);
 });
