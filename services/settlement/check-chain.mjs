@@ -194,7 +194,7 @@ export class TestChain {
     }
     const b = this.makeBlock(n, timestamp, logs);
     this.blocks.set(n, b);
-    for (const r of records) this.receipts.set(r.hash, { ...r, blockHash: b.hash, blockNumber: q(n), transactionHash: r.hash });
+    for (const r of records) this.receipts.set(r.hash, { ...r, transactionIndex: q(external.length), blockHash: b.hash, blockNumber: q(n), transactionHash: r.hash });
     if (finalized) this.finalized = n;
   }
 

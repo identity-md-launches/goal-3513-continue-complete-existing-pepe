@@ -1,5 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import { checkRecovery } from '../store/canonical.mjs';
 
 export class AdmissionStoreError extends Error {
   constructor(code) { super(code); this.name = 'AdmissionStoreError'; this.code = code; }
@@ -58,6 +59,19 @@ export class AdmissionStore {
         bucket TEXT PRIMARY KEY, used INTEGER NOT NULL, reset_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS admission_rate_expiry ON admission_rate_windows(reset_at);`);
+    if (!this.#one("SELECT name FROM pragma_table_info('admission_uses') WHERE name='canonical'")) {
+      this.#db.exec(`ALTER TABLE admission_uses ADD COLUMN canonical INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE admission_uses ADD COLUMN evidence TEXT;
+        ALTER TABLE admission_uses ADD COLUMN exposed INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE admission_uses ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0;
+        UPDATE admission_uses SET exposed=1 WHERE digest IN (SELECT digest FROM admission_quotes WHERE action=1);`);
+    }
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS admission_use_history(
+      digest TEXT NOT NULL, use_hash TEXT NOT NULL, evidence TEXT, revoked INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(digest,use_hash));
+      CREATE TABLE IF NOT EXISTS admission_recoveries(id TEXT PRIMARY KEY, payload TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS admission_quarantines(digest TEXT PRIMARY KEY, recovery_id TEXT NOT NULL);
+      INSERT OR IGNORE INTO admission_use_history SELECT digest,use_hash,evidence,1-canonical FROM admission_uses;`);
   }
   close() { this.#db.close(); }
   #one(sql, ...values) { return this.#db.prepare(sql).get(...values); }
@@ -167,18 +181,71 @@ export class AdmissionStore {
     return this.#one("SELECT * FROM admission_quotes WHERE digest=? AND state='signed'", digest);
   }
   wasUsed(digest) { return !!this.#one('SELECT digest FROM admission_uses WHERE digest=?', digest); }
+  activeUse(digest) {
+    return this.#one('SELECT * FROM admission_uses WHERE digest=? AND canonical=1 AND quarantined=0', digest);
+  }
+  #assertSeed(digest) {
+    if (!this.activeUse(digest)) fail('FINALIZED_GAME_USE_REQUIRED');
+    if (this.#one('SELECT 1 FROM admission_quarantines WHERE digest=?', digest)) fail('SEED_REORGED');
+    if (this.#one('SELECT 1 FROM admission_recoveries WHERE complete=0')) fail('CANONICAL_RECOVERY_PENDING');
+  }
+  claimSeedRelease(digest) {
+    return this.#tx(() => {
+      this.#assertSeed(digest);
+      this.#run('UPDATE admission_uses SET exposed=1 WHERE digest=?', digest);
+      return this.activeUse(digest).use_hash;
+    });
+  }
+  confirmSeedRelease(digest, useHash) {
+    this.#assertSeed(digest);
+    if (this.activeUse(digest).use_hash !== useHash) fail('SEED_REORGED');
+  }
+  /** Trusted indexer only. Revocation is durable even when the original use was never delivered. */
+  reconcileCanonicalRecovery(recovery) {
+    const encoded = checkRecovery(recovery);
+    return this.#tx(() => {
+      const old = this.#one('SELECT payload FROM admission_recoveries WHERE id=?', recovery.id);
+      const ack = () => ({ reconciled: true, quarantinedDigests: recovery.entries.filter(e =>
+        this.#one('SELECT 1 FROM admission_quarantines WHERE digest=?', e.digest)).map(e => e.digest) });
+      if (old) { if (old.payload !== encoded) fail('RECOVERY_CONFLICT'); return ack(); }
+      this.#run('INSERT INTO admission_recoveries(id,payload) VALUES (?,?)', recovery.id, encoded);
+      for (const { digest, useEvidence } of recovery.admissions) {
+        if (!digest) continue;
+        const useHash = hash(useEvidence);
+        this.#run(`INSERT INTO admission_use_history VALUES (?,?,?,1)
+          ON CONFLICT(digest,use_hash) DO UPDATE SET revoked=1`, digest, useHash, useEvidence);
+        this.#run('UPDATE admission_uses SET canonical=0,quarantined=MAX(quarantined,exposed) WHERE digest=? AND use_hash=?', digest, useHash);
+        if (this.#one('SELECT 1 FROM admission_uses WHERE digest=? AND exposed=1 AND use_hash=?', digest, useHash)) {
+          this.#run('INSERT OR IGNORE INTO admission_quarantines VALUES (?,?)', digest, recovery.id);
+        }
+      }
+      for (const e of recovery.entries) if (e.seedReleased && e.digest) {
+        this.#run('INSERT OR IGNORE INTO admission_quarantines VALUES (?,?)', e.digest, recovery.id);
+        this.#run('UPDATE admission_uses SET quarantined=1 WHERE digest=?', e.digest);
+      }
+      return ack();
+    });
+  }
+  completeCanonicalRecovery(recovery) {
+    checkRecovery(recovery);
+    if (!this.#run('UPDATE admission_recoveries SET complete=1 WHERE id=?', recovery.id).changes) fail('RECOVERY_UNKNOWN');
+    return { complete: true };
+  }
   recordUse(digest, useEvidence) {
     return this.#tx(() => {
       if (!this.quoteByDigest(digest)) fail('ADMISSION_NOT_ISSUED');
       const useHash = hash(useEvidence);
+      if (this.#one('SELECT 1 FROM admission_use_history WHERE digest=? AND use_hash=? AND revoked=1', digest, useHash)) fail('ADMISSION_USE_REVOKED');
       const old = this.#one('SELECT * FROM admission_uses WHERE digest=?', digest);
-      if (old) {
+      if (old?.canonical) {
         if (old.use_hash !== useHash) fail('ADMISSION_USED');
         return { duplicate: true, usedAt: old.used_at };
       }
       const usedAt = this.#clock();
-      this.#run('INSERT INTO admission_uses VALUES (?,?,?)', digest, useHash, usedAt);
-      return { duplicate: false, usedAt };
+      this.#run(`INSERT INTO admission_uses(digest,use_hash,used_at,evidence) VALUES (?,?,?,?)
+        ON CONFLICT(digest) DO UPDATE SET use_hash=excluded.use_hash,used_at=excluded.used_at,evidence=excluded.evidence,canonical=1`, digest, useHash, usedAt, useEvidence);
+      this.#run('INSERT OR IGNORE INTO admission_use_history VALUES (?,?,?,0)', digest, useHash, useEvidence);
+      return { duplicate: false, usedAt, replayEligible: !this.#one('SELECT 1 FROM admission_quarantines WHERE digest=?', digest) };
     });
   }
 }

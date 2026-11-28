@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalJSON, fail, isHex } from '../../backend/protocol/hashing.mjs';
+import { canonicalJSON, fail, isHex, sessionIdOf } from '../../backend/protocol/hashing.mjs';
 import { epochWindow } from '../../backend/protocol/schedule.mjs';
 import { recoverAddress } from '../../backend/admission/secp256k1.mjs';
 import { verifyTerminal } from '../verifier/replay.mjs';
 import { decodeSingle } from '../indexer/abi.mjs';
 import { encodeScore, SETTLE, signTransaction } from './codec.mjs';
+import { checkRecovery } from '../../backend/store/canonical.mjs';
 export { SettlementChain } from './chain.mjs';
 
 const MAX_ATTEMPTS = 128;
@@ -15,6 +16,7 @@ const idValid = id => typeof id === 'string' && /^0x[0-9a-f]{64}$/.test(id) && B
 export class Settlement {
   #db; #chain; #sources; #signer; #limits; #now; #bump; #approve; #mode;
   #running = false;
+  #recovering = false;
   #discovery = false;
   #validating = new Set();
 
@@ -64,6 +66,9 @@ export class Settlement {
       CREATE INDEX IF NOT EXISTS attempts_job ON attempts(job, nonce);
       CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, deadline);
       CREATE INDEX IF NOT EXISTS runs_queue ON runs(status, deadline);
+      CREATE TABLE IF NOT EXISTS canonical_recoveries(id TEXT PRIMARY KEY,payload TEXT NOT NULL,complete INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS orphaned_jobs(recovery_id TEXT NOT NULL,id TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(recovery_id,id));
+      CREATE TABLE IF NOT EXISTS replay_quarantines(id TEXT PRIMARY KEY,recovery_id TEXT NOT NULL);
       PRAGMA foreign_keys=ON;`);
     const identity = JSON.stringify([chain.chainId, chain.arcade, chain.verifier,
       chain.arcadeCodeHash, chain.verifierCodeHash, this.#signer.address]);
@@ -75,7 +80,7 @@ export class Settlement {
   }
 
   close() {
-    if (this.#running || this.#discovery || this.#validating.size) fail('OUTBOX_BUSY');
+    if (this.#running || this.#recovering || this.#discovery || this.#validating.size) fail('OUTBOX_BUSY');
     this.#db.close();
   }
 
@@ -87,7 +92,80 @@ export class Settlement {
     catch (e) { this.#db.exec('ROLLBACK'); throw e; }
   }
 
+  /** Private indexer adapter. Verify its common ancestor against this service's own quorum.
+   * Signed attempts and outcomes remain in the historical journal; no winner is accepted here. */
+  async reconcileCanonicalRecovery(recovery) {
+    const encoded = checkRecovery(recovery);
+    if (recovery.chainId !== this.#chain.chainId || recovery.ledger !== this.#chain.arcade) fail('RECOVERY_DOMAIN');
+    const old = this.#db.prepare('SELECT payload FROM canonical_recoveries WHERE id=?').get(recovery.id);
+    if (old) { if (old.payload !== encoded) fail('RECOVERY_CONFLICT'); return { reconciled: true }; }
+    if (this.#running || this.#recovering || this.#discovery || this.#validating.size) fail('OUTBOX_BUSY');
+    this.#recovering = true;
+    try {
+      const heads = await this.#chain.heads();
+      if ((await this.#chain.quorum.blockByNumber(recovery.fork.number)).hash !== recovery.fork.hash ||
+          heads.finalized.number < recovery.fork.number) fail('RECOVERY_ANCESTOR');
+      const jobs = this.#db.prepare('SELECT * FROM jobs').all();
+      const invalid = new Set();
+      // Also check outcomes beyond the indexer's previous cursor, and old journals without heights.
+      for (const job of jobs) {
+        if (!job.outcome) continue;
+        const outcome = JSON.parse(job.outcome);
+        if (outcome.checkedThrough) { invalid.add(job.id); continue; }
+        let number = outcome.blockNumber;
+        if (outcome.blockHash && !Number.isSafeInteger(number)) {
+          if (!outcome.hash) fail('RECOVERY_OUTCOME_UNLOCATED');
+          const raw = await Promise.all(this.#chain.providers.map(p => p.request('eth_getTransactionReceipt', [outcome.hash])));
+          if (raw.every(r => r === null)) { invalid.add(job.id); continue; }
+          if (raw.some(r => r === null)) fail('RPC_DISAGREEMENT');
+          const receipt = await this.#chain.quorum.receipt(outcome.hash);
+          number = receipt.blockNumber;
+          if (receipt.blockHash !== outcome.blockHash) { invalid.add(job.id); continue; }
+        }
+        if (outcome.blockHash && (number > heads.finalized.number ||
+            (await this.#chain.quorum.blockByNumber(number)).hash !== outcome.blockHash)) invalid.add(job.id);
+      }
+      if ((await this.#chain.quorum.blockByNumber(heads.finalized.number)).hash !== heads.finalized.hash) fail('FINALITY_CHANGED');
+      this.#atomic(() => {
+        this.#db.prepare('INSERT INTO canonical_recoveries(id,payload) VALUES (?,?)').run(recovery.id, encoded);
+        const affected = new Set(recovery.entries.map(e => sessionIdOf(e.entryId)));
+        const weeks = new Set(recovery.settlements.map(s => 'week:' + s.epoch));
+        for (const e of recovery.entries) if (e.seedReleased) this.#db.prepare('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)').run(sessionIdOf(e.entryId), recovery.id);
+        for (const job of jobs) {
+          const outcome = job.outcome && JSON.parse(job.outcome);
+          const orphaned = invalid.has(job.id) || affected.has(job.id) || weeks.has(job.id) ||
+            (outcome?.blockNumber > recovery.fork.number) ||
+            recovery.settlements.some(s => s.evidence.blockHash === outcome?.blockHash) ||
+            recovery.orphanedBlocks?.includes(outcome?.blockHash);
+          if (!orphaned) continue;
+          this.#db.prepare('INSERT INTO orphaned_jobs VALUES (?,?,?)').run(recovery.id, job.id, JSON.stringify(job));
+          if (job.kind === 'score' && affected.has(job.id)) {
+            this.#db.prepare('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)').run(job.id, recovery.id);
+            // Nonces are kept until cancellation/finalized receipt reconciliation can retire them.
+            this.#db.prepare("UPDATE jobs SET status='orphaned',outcome=NULL WHERE id=?").run(job.id);
+            this.#db.prepare("UPDATE runs SET status='orphaned',reason='CANONICAL_REORG' WHERE id=?").run(job.id);
+          } else {
+            this.#db.prepare("UPDATE jobs SET status='queued',outcome=NULL WHERE id=?").run(job.id);
+            this.#db.prepare("UPDATE runs SET status='queued',reason='CANONICAL_REORG' WHERE id=?").run(job.id);
+          }
+        }
+        this.#set('finalized', JSON.stringify(heads.finalized));
+      });
+      return { reconciled: true };
+    } finally { this.#recovering = false; }
+  }
+
+  completeCanonicalRecovery(recovery) {
+    checkRecovery(recovery);
+    if (!this.#db.prepare('UPDATE canonical_recoveries SET complete=1 WHERE id=?').run(recovery.id).changes) fail('RECOVERY_UNKNOWN');
+    return { complete: true };
+  }
+  #canonicalReady() {
+    if (this.#recovering || this.#db.prepare('SELECT 1 FROM canonical_recoveries WHERE complete=0').get()) fail('CANONICAL_RECOVERY_PENDING');
+  }
+
   async #heads() {
+    this.#canonicalReady();
     const heads = await this.#chain.heads();
     const stored = this.#meta('finalized');
     if (stored) {
@@ -151,6 +229,7 @@ export class Settlement {
   /** Public relay by session ID. Optional supplied attestations are checked against canonical evidence. */
   async relay(id, publications) {
     if (!idValid(id)) fail('SESSION_ID');
+    if (this.#db.prepare('SELECT 1 FROM replay_quarantines WHERE id=?').get(id)) fail('ORPHANED_SESSION');
     if (this.#validating.has(id)) fail('VALIDATION_IN_PROGRESS');
     if (this.#validating.size >= 4) fail('VALIDATION_BUSY');
     this.#validating.add(id);
@@ -158,6 +237,8 @@ export class Settlement {
       const heads = await this.#heads();
       const roles = await this.#roles(heads.finalized);
       const v = await this.#validate(id, heads, roles, publications);
+      this.#canonicalReady();
+      if (this.#db.prepare('SELECT 1 FROM replay_quarantines WHERE id=?').get(id)) fail('ORPHANED_SESSION');
       const outcome = v.canonical.scored ? await this.#chain.scoreOutcome(v.score, heads.finalized) : null;
       const closed = Math.max(this.#now(), heads.latest.timestamp) >= v.end;
       this.#atomic(() => {
@@ -224,7 +305,8 @@ export class Settlement {
     const payload = row.payload ? JSON.parse(row.payload) : null;
     const attempts = this.#db.prepare('SELECT hash,nonce,at FROM attempts WHERE job=? ORDER BY rowid').all(row.id);
     return { id: row.id, epoch: row.epoch, deadline: row.deadline, status: row.status, reason: row.reason,
-      digest: payload?.digest, terminalRoot: payload?.terminalRoot, calldata: payload?.data, outcome, attempts };
+      digest: payload?.digest, terminalRoot: payload?.terminalRoot,
+      calldata: this.#db.prepare('SELECT 1 FROM replay_quarantines WHERE id=?').get(row.id) ? undefined : payload?.data, outcome, attempts };
   }
 
   status(id) {
@@ -250,6 +332,7 @@ export class Settlement {
   }
 
   #record(id, status, outcome = null) {
+    if (this.#db.prepare('SELECT 1 FROM replay_quarantines WHERE id=?').get(id)) status = 'orphaned';
     this.#db.prepare('UPDATE jobs SET status=?,nonce=NULL,outcome=? WHERE id=?').run(status, outcome && JSON.stringify(outcome), id);
     this.#db.prepare('UPDATE runs SET status=?,reason=NULL WHERE id=?').run(status, id);
   }
@@ -269,7 +352,7 @@ export class Settlement {
       const payload = JSON.parse(job.payload);
       if (receipt.status && !attempt.cancel) {
         const verified = await this.#chain.verifyOutcome({ ...job, ...payload }, receipt);
-        const outcome = { ...verified, hash: attempt.hash, blockHash: receipt.blockHash };
+        const outcome = { ...verified, hash: attempt.hash, blockHash: receipt.blockHash, blockNumber: receipt.blockNumber };
         this.#atomic(() => {
           if (job.kind === 'score') {
             this.#record(job.id, 'recorded', outcome);
@@ -294,7 +377,7 @@ export class Settlement {
         const status = outcome ? 'recorded' : advanced ? 'advanced' :
           score && heads.finalized.timestamp >= job.deadline ? 'late' : 'queued';
         this.#atomic(() => this.#record(job.id, status, outcome ?? {
-          hash: receipt.transactionHash, blockHash: receipt.blockHash, cancelled: attempt.cancel, reverted: receipt.status === 0,
+          hash: receipt.transactionHash, blockHash: receipt.blockHash, blockNumber: receipt.blockNumber, cancelled: attempt.cancel, reverted: receipt.status === 0,
         }));
       }
       return true;
@@ -304,6 +387,7 @@ export class Settlement {
   }
 
   async #dispatch(job, head, nonce) {
+    this.#canonicalReady();
     const c = this.#chain;
     const from = this.#signer.address;
     const previousRow = this.#db.prepare('SELECT at,body FROM attempts WHERE job=? AND nonce=? ORDER BY rowid DESC LIMIT 1')
@@ -312,7 +396,8 @@ export class Settlement {
     const payload = JSON.parse(job.payload);
     let cancel;
     if (job.kind === 'score') {
-      cancel = Math.max(this.#now(), head.timestamp) >= job.deadline || (await c.entry(BigInt(job.id), head)).scored;
+      cancel = !!this.#db.prepare('SELECT 1 FROM replay_quarantines WHERE id=?').get(job.id) ||
+        Math.max(this.#now(), head.timestamp) >= job.deadline || (await c.entry(BigInt(job.id), head)).scored;
       if (!cancel && await this.#eligibility(job.id, payload.score, payload.terminalRoot) !== true) {
         if (!previous) fail('ELIGIBILITY_UNAVAILABLE');
         cancel = true;

@@ -34,10 +34,11 @@ test('finalized purchase registers in the real SessionStore and a reorg quaranti
   chain.fork(entryBlock); chain.mineN(2); chain.finalize();
   const r2 = await indexer.syncOnce();
   assert.equal(r2.reorgs.length, 1);
-  assert.ok(seen.includes('reorg'));
+  assert.ok(seen.includes('canonical-recovery'));
   // the store now refuses to register the orphaned log identity again
   assert.throws(() => store.registerPurchase({ chainId: 1, contract: chain.arcade, txHash: p.hash, logIndex: 0, blockNumber: entryBlock, blockHash: chain.blocks[entryBlock].hash,
     wallet: alice, epoch: '2970', entryId: '1', royal: false, royalEvidence: {}, finality: { tag: 'finalized', blockNumber: chain.finalized, blockHash: chain.blocks[chain.finalized].hash },
     seedCommitment: p.admission.seedCommitment, nonce: '3', rulesHash: p.admission.rulesHash }), { code: 'REORGED' });
   indexer.close();
+  store.close();
 });

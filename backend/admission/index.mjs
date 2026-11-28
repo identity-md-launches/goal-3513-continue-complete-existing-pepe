@@ -390,15 +390,22 @@ export class AdmissionService {
     if (!isHex(digest, 32) || typeof useEvidence !== 'string' || !useEvidence || useEvidence.length > 8192) fail('INVALID_ARGUMENT');
     return this.#store.recordUse(digest.toLowerCase(), useEvidence);
   }
+  reconcileCanonicalRecovery(recovery) {
+    if (recovery.ledger !== this.#ledger || recovery.chainId !== CHAIN_ID) fail('RECOVERY_DOMAIN');
+    return this.#store.reconcileCanonicalRecovery(recovery);
+  }
+  completeCanonicalRecovery(recovery) { return this.#store.completeCanonicalRecovery(recovery); }
 
   /** Trusted runtime/verifier only, after the indexer records a finalized game admission use. */
   async openUsedGameSeed({ digest }) {
     if (!isHex(digest, 32)) fail('INVALID_ARGUMENT');
     digest = digest.toLowerCase();
     const row = this.#store.quoteByDigest(digest);
-    if (!row || row.action !== ACTION.GAME_ENTRY || !this.#store.wasUsed(digest)) fail('FINALIZED_GAME_USE_REQUIRED');
+    if (!row || row.action !== ACTION.GAME_ENTRY || !this.#store.activeUse(digest)) fail('FINALIZED_GAME_USE_REQUIRED');
+    const useHash = this.#store.claimSeedRelease(digest);
     const admission = JSON.parse(row.admission_json);
     const seedSecret = await this.#openSeed({ keyRef: row.seed_key_ref, ciphertext: row.seed_ciphertext }, admission);
+    this.#store.confirmSeedRelease(digest, useHash);
     return Object.freeze({ admission: Object.freeze(admission), seedSecret });
   }
 }

@@ -44,6 +44,7 @@ export const RUN_ARCADE_FUNCTIONS = Object.freeze([
   fn('IMD', [], [['address', '']]), fn('VERIFIER', [], [['address', '']]), fn('RULES_HASH', [], [['bytes32', '']]),
   fn('UNIT', [], [['uint256', '']]), fn('SINK', [], [['address', '']]), fn('DEV', [], [['address', '']]),
   fn('lastEntryId', [], [['uint256', '']]), fn('nextUnsettledEpoch', [], [['uint256', '']]),
+  fn('liabilities', [], [['uint256', '']]),
   fn('skinMask', [['address', '']], [['uint256', '']]), fn('royalEpochPlusOne', [['address', '']], [['uint256', '']]),
   fn('nonceUsed', [['address', ''], ['uint256', '']], [['bool', '']]),
   { ...fn('entryOf', [['uint256', 'entryId']], []), outputs: [{ name: '', type: 'tuple', components: ENTRY_TUPLE.map(([type, name]) => ({ name, type })) }] },

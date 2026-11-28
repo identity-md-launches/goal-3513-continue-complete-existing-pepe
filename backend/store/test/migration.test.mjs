@@ -20,7 +20,7 @@ function setup(t) {
   const opts = { purchaseContract: contract, graceMs: 1000, leaseMs: 50000, clock: () => now };
   return { path: join(dir, 'paid.sqlite'), opts, tick(v) { now = v; } };
 }
-test('v1 database migrates to v3 once, preserving legacy evidence and digests across restarts', t => {
+test('v1 database migrates to v4 once, preserving legacy evidence and digests across restarts', t => {
   const f = setup(t);
   const v1 = new V1Store(f.path, f.opts);
   v1.registerPurchase(purchase(0)); v1.claim(claim(0, 'legacy-finished'));
@@ -51,7 +51,7 @@ test('v1 database migrates to v3 once, preserving legacy evidence and digests ac
   assert.equal(s.getSession('legacy-finished').replay_digest, done.replay_digest);
   s.close();
 });
-test('fresh database is created at v3 and newer schemas are refused', t => {
+test('fresh database is created at v4 and newer schemas are refused', t => {
   const f = setup(t);
   const s = new SessionStore(f.path, f.opts);
   s.close();
@@ -60,7 +60,7 @@ test('fresh database is created at v3 and newer schemas are refused', t => {
   db.exec(`PRAGMA user_version=${SCHEMA_VERSION + 1}`); db.close();
   assert.throws(() => new SessionStore(f.path, f.opts), e => e.code === 'NEWER_SCHEMA');
 });
-test('v3 store refuses to be opened by the frozen v1 code', t => {
+test('v4 store refuses to be opened by the frozen v1 code', t => {
   const f = setup(t);
   new SessionStore(f.path, f.opts).close();
   assert.throws(() => new V1Store(f.path, f.opts), e => e.code === 'NEWER_SCHEMA');

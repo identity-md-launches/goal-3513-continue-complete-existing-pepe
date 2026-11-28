@@ -8,6 +8,7 @@ import { verifySeedEvidence } from '../protocol/evidence.mjs';
 import { SCHEMAS, validate } from '../protocol/schemas.mjs';
 import { checkSignatureShape } from '../protocol/signer.mjs';
 import { serializeState, deserializeState } from '../../game/engine.mjs';
+import { checkRecovery } from './canonical.mjs';
 
 export { ScoreReservationStore } from './score-reservations.mjs';
 export { INPUT_ACTIONS } from '../protocol/inputs.mjs';
@@ -45,7 +46,7 @@ const scoreRole = role => {
   return role;
 };
 const pageSize = limit => { if (int(limit, 1) > 100) fail('INVALID_ARGUMENT'); return limit; };
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 export function purchaseKey({ chainId, txHash, logIndex }) {
   if (chainId !== 1) fail('WRONG_CHAIN');
   return `1:${hex(txHash, 64)}:${int(logIndex)}`;
@@ -53,8 +54,8 @@ export function purchaseKey({ chainId, txHash, logIndex }) {
 
 /** Trusted server API only. Never expose this object directly to a browser. */
 export class SessionStore {
-  #db; #clock; #policy; #authorize;
-  constructor(path, { purchaseContract, graceMs = 15000, leaseMs = 5000, clock = Date.now, authorize } = {}) {
+  #db; #clock; #policy; #authorize; #canonicalGuard;
+  constructor(path, { purchaseContract, graceMs = 15000, leaseMs = 5000, clock = Date.now, authorize, canonicalGuard } = {}) {
     str(path, 4096);
     if (path === ':memory:') fail('DURABLE_PATH_REQUIRED');
     this.#policy = { purchaseContract: hex(purchaseContract, 40), graceMs: int(graceMs, 1), leaseMs: int(leaseMs, 1) };
@@ -64,6 +65,8 @@ export class SessionStore {
     this.#clock = clock;
     if (authorize !== undefined && typeof authorize !== 'function') fail('INVALID_ARGUMENT');
     this.#authorize = authorize;
+    if (canonicalGuard !== undefined && typeof canonicalGuard !== 'function') fail('INVALID_ARGUMENT');
+    this.#canonicalGuard = canonicalGuard;
 
     this.#db = new DatabaseSync(path);
     try {
@@ -87,7 +90,7 @@ export class SessionStore {
     } catch (error) { this.#db.close(); throw error; }
   }
   #requireAuthority(kind, facts) {
-    if (this.#authorize?.(kind, JSON.parse(canonicalJSON(facts, 262144))) !== true) fail('PROOF_REQUIRED');
+    if (this.#authorize?.(kind, JSON.parse(canonicalJSON(facts, kind.startsWith('canonical-recovery') ? 16 << 20 : 262144))) !== true) fail('PROOF_REQUIRED');
   }
   close() { this.#db.close(); }
   #one(sql, ...args) { return this.#db.prepare(sql).get(...args); }
@@ -113,7 +116,10 @@ export class SessionStore {
       rulesHash: RULES_HASH, seedCommitment: s.seed_commitment };
   }
   #canonicalPurchase(s) {
-    if (this.#one('SELECT status FROM purchases WHERE entry_key=?', s.entry_key).status !== 'finalized') fail('REORGED');
+    const p = this.#one('SELECT status,entry_id FROM purchases WHERE entry_key=?', s.entry_key);
+    if (p.status !== 'finalized' || this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', p.entry_id)) fail('REORGED');
+    if (this.#one('SELECT 1 FROM canonical_recoveries WHERE complete=0') ||
+        (this.#canonicalGuard && this.#canonicalGuard() !== true)) fail('CANONICAL_RECOVERY_PENDING');
   }
   #now() {
     const now = Math.max(int(this.#clock()), Number(this.#one('SELECT value FROM store_meta WHERE key=?', 'clock').value));
@@ -150,7 +156,10 @@ export class SessionStore {
     });
   }
   /** Only an authenticated chain indexer may call this after checking finalized ancestry. */
-  registerPurchase(p) {
+  registerPurchase(p) { return this.#registerPurchase(p, false); }
+  /** Canonical indexer redelivery. A quarantined occurrence is acknowledged, never made playable. */
+  reconcilePurchase(p) { return this.#registerPurchase(p, true); }
+  #registerPurchase(p, reconcile) {
     const key = purchaseKey(p);
     const contract = hex(p.contract, 40);
     if (contract !== this.#policy.purchaseContract) fail('WRONG_CONTRACT');
@@ -168,19 +177,37 @@ export class SessionStore {
     this.#requireAuthority('purchase', { ...p, txHash: hex(p.txHash, 64), finality, key, contract,
       seedCommitment, nonce, blockHash, blockNumber, wallet, epoch: ep });
     return this.#tx(() => {
-      if (this.#one('SELECT 1 FROM orphaned_purchases WHERE entry_key=?', key)) fail('REORGED');
+      if (!reconcile && this.#one('SELECT 1 FROM orphaned_purchases WHERE entry_key=?', key)) fail('REORGED');
       const old = this.#one('SELECT * FROM purchases WHERE entry_key=?', key);
-      if (old) {
-        if (old.status !== 'finalized') fail('REORGED');
+      const occurrence = `${blockHash}:${p.logIndex}`;
+      if (this.#one('SELECT 1 FROM purchase_history WHERE occurrence=? AND revoked=1', occurrence)) fail('REORGED');
+      const canonical = this.#one('SELECT occurrence FROM canonical_purchases WHERE entry_id=?', entryId);
+      if (canonical && canonical.occurrence !== occurrence) fail(old ? 'PURCHASE_CONFLICT' : 'ENTRY_USED');
+      if (p.replayQuarantined === true) this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)', entryId, canonicalJSON(p));
+      const quarantined = !!this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', entryId);
+      if (reconcile && quarantined) {
+        this.#run('INSERT OR IGNORE INTO purchase_history VALUES (?,?,?,0)', occurrence, key, canonicalJSON(p));
+        this.#run('INSERT OR REPLACE INTO canonical_purchases VALUES (?,?,?,?,0)', entryId, key, occurrence, canonicalJSON(p));
+        return { entry_key: key, entry_id: entryId, canonical: true, replayEligible: false, status: 'quarantined' };
+      }
+      if (old?.status === 'reorged') {
+        if (!reconcile || old.block_hash === blockHash || this.#one('SELECT 1 FROM sessions WHERE entry_key=?', key)) fail('REORGED');
+        // The old immutable occurrence and its revocation remain in purchase_history.
+        this.#run(`UPDATE purchases SET entry_id=?,seed_commitment=?,admission_nonce=?,block_hash=?,block_number=?,wallet=?,epoch=?,royal=?,royal_evidence=?,finality_evidence=?,status='finalized'
+          WHERE entry_key=?`, entryId, seedCommitment, nonce, blockHash, blockNumber, wallet, ep, +p.royal, royalEvidence, canonicalJSON(finality), key);
+      } else if (old) {
         if (old.entry_id === null) fail('LEGACY_PURCHASE_READ_ONLY');
         if (old.entry_id !== entryId || old.seed_commitment !== seedCommitment || old.admission_nonce !== nonce || old.contract !== contract || old.block_hash !== blockHash || old.block_number !== blockNumber || old.wallet !== wallet || old.epoch !== ep || old.royal !== +p.royal || old.royal_evidence !== royalEvidence) fail('PURCHASE_CONFLICT');
         return { ...old, royal: !!old.royal };
+      } else {
+        if (this.#one("SELECT entry_key FROM purchases WHERE entry_id=? AND status='finalized'", entryId)) fail('ENTRY_USED');
+        if (this.#one('SELECT epoch FROM settled_epochs WHERE epoch=?', ep)) fail('EPOCH_SETTLED');
+        const now = this.#now();
+        this.#run('INSERT INTO purchases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', key, 1, contract, hex(p.txHash,64), p.logIndex, blockHash, blockNumber, wallet, ep, +p.royal, royalEvidence, canonicalJSON(finality), 'finalized', now, entryId, seedCommitment, nonce);
+        this.#event(null, key, 'purchase_finalized', now, { finality });
       }
-      if (this.#one('SELECT entry_key FROM purchases WHERE entry_id=?', entryId)) fail('ENTRY_USED');
-      if (this.#one('SELECT epoch FROM settled_epochs WHERE epoch=?', ep)) fail('EPOCH_SETTLED');
-      const now = this.#now();
-      this.#run('INSERT INTO purchases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', key, 1, contract, hex(p.txHash,64), p.logIndex, blockHash, blockNumber, wallet, ep, +p.royal, royalEvidence, canonicalJSON(finality), 'finalized', now, entryId, seedCommitment, nonce);
-      this.#event(null, key, 'purchase_finalized', now, { finality });
+      this.#run('INSERT OR IGNORE INTO purchase_history VALUES (?,?,?,0)', occurrence, key, canonicalJSON(p));
+      this.#run('INSERT OR REPLACE INTO canonical_purchases VALUES (?,?,?,?,1)', entryId, key, occurrence, canonicalJSON(p));
       return { ...this.#one('SELECT * FROM purchases WHERE entry_key=?', key), royal: p.royal };
     });
   }
@@ -192,6 +219,9 @@ export class SessionStore {
       const p = this.#one('SELECT * FROM purchases WHERE entry_key=?', entryKey);
       if (!p) fail('PURCHASE_NOT_FOUND');
       if (p.status !== 'finalized') fail('REORGED');
+      if (this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', p.entry_id)) fail('REORGED');
+      if (this.#one('SELECT 1 FROM canonical_recoveries WHERE complete=0') ||
+          (this.#canonicalGuard && this.#canonicalGuard() !== true)) fail('CANONICAL_RECOVERY_PENDING');
       if (p.entry_id === null) fail('LEGACY_PURCHASE_READ_ONLY');
       if (this.#one('SELECT epoch FROM settled_epochs WHERE epoch=?', ep)) fail('EPOCH_SETTLED');
       if (sessionIdOf(p.entry_id) !== sessionId || rulesVersion !== RULES_DESCRIPTOR.rulesVersion) fail('PROTOCOL_MISMATCH');
@@ -559,24 +589,78 @@ export class SessionStore {
     if (!/^1:0x[0-9a-f]{64}:(0|[1-9][0-9]*)$/.test(str(entryKey))) fail('INVALID_ARGUMENT');
     const encoded = canonicalJSON(evidence);
     this.#requireAuthority('reorg', { entryKey, evidence });
+    return this.#tx(() => this.#markReorg(entryKey, evidence, encoded));
+  }
+  #markReorg(entryKey, evidence, encoded = canonicalJSON(evidence)) {
+    const p = this.#one('SELECT * FROM purchases WHERE entry_key=?', entryKey);
+    if (evidence.entryId && evidence.seedReleased) this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)', evidence.entryId, encoded);
+    // The canonical occurrence may differ from the immutable session's purchase after a prior reorg.
+    const current = this.#one('SELECT * FROM canonical_purchases WHERE entry_key=?', entryKey);
+    if (current) {
+      const body = JSON.parse(current.body);
+      if (evidence.reason === 'seed-block-reorg') {
+        this.#run('UPDATE canonical_purchases SET replay_eligible=0 WHERE entry_key=?', entryKey);
+      } else if (!evidence.orphanedBlockHash || body.blockHash === evidence.orphanedBlockHash) {
+        this.#run('UPDATE purchase_history SET revoked=1 WHERE occurrence=?', current.occurrence);
+        this.#run('DELETE FROM canonical_purchases WHERE entry_key=?', entryKey);
+      }
+    }
+    if (!p) {
+      if (!this.#one('SELECT 1 FROM orphaned_purchases WHERE entry_key=?', entryKey)) {
+        this.#run('INSERT INTO orphaned_purchases VALUES (?,?,?)', entryKey, encoded, this.#now());
+      }
+      return;
+    }
+    if (p.status === 'reorged') return;
+    if (evidence.reason !== 'seed-block-reorg' && evidence.orphanedBlockHash && p.block_hash !== evidence.orphanedBlockHash) return;
+    const now = this.#now();
+    if (evidence.reason !== 'seed-block-reorg') this.#run(
+      `INSERT INTO purchase_history VALUES (?,?,?,1) ON CONFLICT(occurrence) DO UPDATE SET revoked=1`,
+      `${p.block_hash}:${p.log_index}`, entryKey, canonicalJSON({ ...p }));
+    this.#run("UPDATE purchases SET status='reorged' WHERE entry_key=?", entryKey);
+    const s = this.#one('SELECT * FROM sessions WHERE entry_key=?', entryKey);
+    if (s) {
+      if (p.entry_id) this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)', p.entry_id, encoded);
+      if (['active','disconnected'].includes(s.state)) this.#terminal(s, 'invalidated', { reason: 'purchase_reorg' }, now);
+      this.#run("UPDATE sessions SET attestation_status='revoked',updated_at=? WHERE id=?", now, s.id);
+    }
+    this.#event(s?.id ?? null, entryKey, 'purchase_reorged', now, evidence);
+  }
+  reconcileCanonicalRecovery(recovery) {
+    const encoded = checkRecovery(recovery);
+    if (recovery.ledger !== this.#policy.purchaseContract || recovery.chainId !== 1) fail('RECOVERY_DOMAIN');
+    this.#requireAuthority('canonical-recovery', { recovery });
     return this.#tx(() => {
-      const p = this.#one('SELECT * FROM purchases WHERE entry_key=?', entryKey);
-      if (!p) {
-        if (!this.#one('SELECT 1 FROM orphaned_purchases WHERE entry_key=?', entryKey)) {
-          this.#run('INSERT INTO orphaned_purchases VALUES (?,?,?)', entryKey, encoded, this.#now());
+      const prior = this.#one('SELECT payload FROM canonical_recoveries WHERE id=?', recovery.id);
+      const ack = () => ({ reconciled: true, quarantinedEntries: recovery.entries.filter(e =>
+        this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', e.entryId)).map(e => e.entryId) });
+      if (prior) { if (prior.payload !== encoded) fail('RECOVERY_CONFLICT'); return ack(); }
+      this.#run('INSERT INTO canonical_recoveries(id,payload) VALUES (?,?)', recovery.id, encoded);
+      for (const e of recovery.entries) this.#markReorg(e.entryKey, { ...e.evidence, entryId: e.entryId, seedReleased: e.seedReleased });
+      for (const s of recovery.settlements) {
+        const old = this.#one('SELECT evidence FROM settled_epochs WHERE epoch=?', s.epoch);
+        const evidence = canonicalJSON(s.evidence);
+        this.#run('INSERT OR REPLACE INTO settlement_history VALUES (?,?,?,1)', sha(evidence), s.epoch, evidence);
+        if (old && JSON.parse(old.evidence).blockHash === s.evidence.blockHash) {
+          this.#run('INSERT OR REPLACE INTO settlement_history VALUES (?,?,?,1)', sha(old.evidence), s.epoch, old.evidence);
+          this.#run('DELETE FROM settled_epochs WHERE epoch=?', s.epoch);
         }
-        return;
       }
-      if (p.status === 'reorged') return;
-      const now = this.#now();
-      this.#run("UPDATE purchases SET status='reorged' WHERE entry_key=?", entryKey);
-      const s = this.#one('SELECT * FROM sessions WHERE entry_key=?', entryKey);
-      if (s) {
-        if (['active','disconnected'].includes(s.state)) this.#terminal(s, 'invalidated', { reason: 'purchase_reorg' }, now);
-        this.#run("UPDATE sessions SET attestation_status='revoked',updated_at=? WHERE id=?", now, s.id);
-      }
-      this.#event(s?.id ?? null, entryKey, 'purchase_reorged', now, evidence);
+      return ack();
     });
+  }
+  completeCanonicalRecovery(recovery) {
+    checkRecovery(recovery);
+    this.#requireAuthority('canonical-recovery-complete', { recovery });
+    if (!this.#run('UPDATE canonical_recoveries SET complete=1 WHERE id=?', recovery.id).changes) fail('RECOVERY_UNKNOWN');
+    return { complete: true };
+  }
+  canonicalPurchase(entryId) {
+    const row = this.#one('SELECT * FROM canonical_purchases WHERE entry_id=?', epoch(entryId));
+    return row ? { ...JSON.parse(row.body), replayEligible: !!row.replay_eligible } : null;
+  }
+  #retentionReady() {
+    if (this.#one('SELECT 1 FROM canonical_recoveries WHERE complete=0') || this.#canonicalGuard?.() !== true) fail('RETENTION_HOLD');
   }
   openDispute(id, disputeId, evidence) {
     str(disputeId); const encoded = canonicalJSON(evidence);
@@ -667,6 +751,8 @@ export class SessionStore {
   }
   isEligible(id) {
     return this.#snapshot(() => {
+      if (this.#one('SELECT 1 FROM canonical_recoveries WHERE complete=0') ||
+          (this.#canonicalGuard && this.#canonicalGuard() !== true)) return false;
       if (!this.#one('SELECT id FROM eligible_runs WHERE id=?', str(id))) return false;
       this.#checkEligible(id);
       return true;
@@ -683,6 +769,9 @@ export class SessionStore {
     const encoded = canonicalJSON(evidence);
     this.#requireAuthority('settlement', { epoch: ep, evidence });
     return this.#tx(() => {
+      if (this.#one('SELECT 1 FROM settlement_history WHERE evidence_hash=? AND revoked=1', sha(encoded))) fail('SETTLEMENT_REVOKED');
+      if (evidence.blockHash && this.#one(`SELECT 1 FROM settlement_history WHERE epoch=? AND revoked=1
+          AND json_extract(evidence,'$.blockHash')=? AND json_extract(evidence,'$.logIndex')=?`, ep, evidence.blockHash, evidence.logIndex)) fail('SETTLEMENT_REVOKED');
       const old = this.#one('SELECT evidence FROM settled_epochs WHERE epoch=?', ep);
       if (old) {
         if (old.evidence !== encoded) fail('SETTLEMENT_CONFLICT');
@@ -691,11 +780,13 @@ export class SessionStore {
       if (this.#one(`SELECT s.id FROM sessions s JOIN run_protocol r ON r.session_id=s.id
         WHERE s.epoch=? AND s.state IN ('active','disconnected') LIMIT 1`, ep)) fail('EPOCH_ACTIVE');
       this.#run('INSERT INTO settled_epochs VALUES (?,?)', ep, encoded);
+      this.#run('INSERT OR IGNORE INTO settlement_history VALUES (?,?,?,0)', sha(encoded), ep, encoded);
     });
   }
   listArchiveCandidates(ep, { after = '', limit = 100 } = {}) {
     ep = epoch(ep); pageSize(limit);
     if (typeof after !== 'string' || after.length > 256) fail('INVALID_ARGUMENT');
+    this.#retentionReady();
     return this.#all(`SELECT s.id,r.archive_digest FROM run_protocol r JOIN sessions s ON s.id=r.session_id
       JOIN settled_epochs e ON e.epoch=r.epoch WHERE r.epoch=? AND r.session_id>? AND s.terminal_at IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM disputes d WHERE d.session_id=s.id)
@@ -703,6 +794,7 @@ export class SessionStore {
       ORDER BY r.session_id LIMIT ?`, ep, after, limit).map(row => ({ ...row }));
   }
   #archiveCandidate(id) {
+    this.#retentionReady();
     const s = this.#session(id), run = this.#protocol(id);
     if (!s.terminal || !this.#one('SELECT 1 FROM settled_epochs WHERE epoch=?', s.epoch) ||
         this.#one('SELECT 1 FROM disputes WHERE session_id=? LIMIT 1', id)) fail('RETENTION_HOLD');

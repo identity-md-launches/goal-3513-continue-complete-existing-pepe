@@ -28,6 +28,12 @@ function sinks() {
     },
     markReorg(key, ev) { calls.push(['reorg', key]); this.reorged.set(key, ev); },
     recordSettledEpoch(ep, ev) { calls.push(['settlement', ep]); this.settled.set(ep, ev); },
+    reconcileCanonicalRecovery(r) {
+      for (const e of r.entries) this.markReorg(e.entryKey, e.evidence);
+      for (const s of r.settlements) this.settled.delete(s.epoch);
+      return { reconciled: true };
+    },
+    completeCanonicalRecovery() { return { complete: true }; },
   };
   const admission = {
     uses: new Map(),
@@ -36,8 +42,14 @@ function sinks() {
       if (old !== undefined && old !== useEvidence) throw Object.assign(new Error('conflict'), { code: 'USE_CONFLICT' });
       calls.push(['use', digest]); this.uses.set(digest, useEvidence); return true;
     },
+    reconcileCanonicalRecovery(r) {
+      for (const a of r.admissions) if (this.uses.get(a.digest) === a.useEvidence) this.uses.delete(a.digest);
+      return { reconciled: true };
+    },
+    completeCanonicalRecovery() { return { complete: true }; },
   };
-  return { store, admission, calls };
+  const passive = () => ({ reconcileCanonicalRecovery: () => ({ reconciled: true }), completeCanonicalRecovery: () => ({ complete: true }) });
+  return { store, admission, calls, projections: passive(), settlement: passive() };
 }
 
 function setup({ chain = new FakeChain(), tamperA, tamperB, sinks: s = sinks(), databasePath = tmpDb(), maxLogs = 2000, chainIdA, chainIdB, ...cfg } = {}) {
@@ -193,9 +205,9 @@ test('canonical mismatch rolls back projections, marks reorg, and rebuilds from 
   const e = await t.indexer.resolveEntry({ wallet: alice, entryId: 1 });
   assert.notEqual(e.blockHash, s.entryBlock); assert.equal(e.nonce, '3');
   assert.equal(t.sinks.store.registered.size, 3);
-  // admission has no use-revocation API: the re-mined use conflicts and is surfaced for reconciliation
+  // The old use is revoked before the replacement is delivered.
   const failing = t.indexer.status().failingDeliveries;
-  assert.ok(failing.some(f => f.kind === 'admission-use' && f.last_error === 'USE_CONFLICT'));
+  assert.deepEqual(failing, []);
   t.indexer.close();
 });
 
@@ -365,7 +377,8 @@ test('runtime waits for finalized seed height and permanently quarantines a rele
   assert.equal(rebuilt.reorgs.length, 1);
   assert.equal(t.sinks.store.reorged.get(`1:${purchase.hash}:0`).reason, 'seed-block-reorg');
   assert.ok(await restart.indexer.resolveEntry(input), 'the purchase remains canonical');
-  await assert.rejects(restart.indexer.finalizedBlock(entryBlock + 2), { code: 'REORGED' });
+  assert.equal((await restart.indexer.finalizedBlock(entryBlock + 2)).hash, t.chain.blocks[entryBlock + 2].hash,
+    'generic block reads return current canonical truth; replay quarantine is per entry/commitment');
   await assert.rejects(createRuntimeEntryResolver({ indexer: restart.indexer, admission: custody }).resolveEntry(input), { code: 'REORGED' });
   assert.equal(opens, 1);
   restart.indexer.close();
@@ -398,7 +411,7 @@ test('settlement checks the full pot and no-winner rollover even when both provi
     ? result.filter(log => log.transactionHash !== first) : result;
   const t = setup({ chain, tamperA: drop, tamperB: drop });
   await t.indexer.start();
-  await assert.rejects(t.indexer.syncOnce(), { code: 'SETTLEMENT_MISMATCH' });
+  await assert.rejects(t.indexer.syncOnce(), { code: 'MISSED_LOGS' });
   assert.deepEqual(t.sinks.calls, []);
   omit = false;
   await t.indexer.syncOnce();

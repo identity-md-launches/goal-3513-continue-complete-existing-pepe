@@ -112,6 +112,41 @@ export class ProviderQuorum {
     if (block.number !== n) fail('RPC_BAD_RESPONSE', 'unexpected block number');
     return block;
   }
+  /** Independently agreed transaction manifest, including transactions with no Arcade logs. */
+  async blockTransactions(n) {
+    const block = await this.#both('eth_getBlockByNumber', [qty(n), false], b => {
+      const header = normBlock(b);
+      if (!Array.isArray(b.transactions)) fail('RPC_BAD_RESPONSE', 'block transaction manifest missing');
+      const transactions = b.transactions.map(hash32);
+      if (new Set(transactions).size !== transactions.length) fail('RPC_BAD_RESPONSE', 'duplicate block transaction');
+      return { ...header, transactions };
+    });
+    if (block.number !== n) fail('RPC_BAD_RESPONSE', 'unexpected block number');
+    return block;
+  }
+  /** Every receipt is checked, including indirect contract calls. This is provider agreement,
+   * not a cryptographic proof of the transaction/receipt tries; see canonical-recovery docs. */
+  async completeBlock(n) {
+    const block = await this.blockTransactions(n);
+    const logs = [];
+    // Bound provider load while allowing the receipt audit to keep up with a busy chain.
+    for (let start = 0; start < block.transactions.length; start += 8) {
+      const receipts = await Promise.all(block.transactions.slice(start, start + 8).map(hash => this.receipt(hash)));
+      for (const [offset, receipt] of receipts.entries()) {
+        const i = start + offset, hash = block.transactions[i];
+        if (receipt.transactionHash !== hash || receipt.transactionIndex !== i || receipt.blockNumber !== n ||
+            receipt.blockHash !== block.hash || ![0, 1].includes(receipt.status) || (!receipt.status && receipt.logs.length)) {
+          fail('RPC_BAD_RESPONSE', 'receipt does not match complete block');
+        }
+        for (const log of receipt.logs) {
+          if (log.transactionHash !== hash || log.transactionIndex !== i || log.blockNumber !== n ||
+              log.blockHash !== block.hash || log.logIndex !== logs.length) fail('RPC_BAD_RESPONSE', 'receipt log sequence');
+          logs.push(log);
+        }
+      }
+    }
+    return { block, logs };
+  }
   async code(address, blockHash) { return this.#both('eth_getCode', [address, { blockHash, requireCanonical: true }], data); }
   /** eth_call pinned by EIP-1898 to one canonical block hash on both providers. */
   async call(to, calldata, blockHash) {
@@ -120,7 +155,7 @@ export class ProviderQuorum {
   async receipt(txHash) {
     return this.#both('eth_getTransactionReceipt', [txHash], (r) => {
       if (!r) fail('RPC_BAD_RESPONSE', 'receipt missing');
-      return { transactionHash: hash32(r.transactionHash), blockHash: hash32(r.blockHash), blockNumber: parseQty(r.blockNumber), status: parseQty(r.status),
+      return { transactionHash: hash32(r.transactionHash), transactionIndex: parseQty(r.transactionIndex), blockHash: hash32(r.blockHash), blockNumber: parseQty(r.blockNumber), status: parseQty(r.status),
         to: r.to ? addr(r.to) : null, logs: (Array.isArray(r.logs) ? r.logs : fail('RPC_BAD_RESPONSE', 'receipt logs')).map(normLog) };
     });
   }

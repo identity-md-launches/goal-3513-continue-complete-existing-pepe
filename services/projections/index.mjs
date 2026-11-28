@@ -6,6 +6,7 @@ import { ACHIEVEMENTS, ACHIEVEMENT_VERSION, awardsForRun } from '../../shared/ac
 import { createIndexerSource } from './source.mjs';
 import { reduceEvent, emptyWeek, emptyProfile } from './reducer.mjs';
 import { fail, uint, integer, walletOf, hashOf, epochOfInput, pageLimit, keys } from './validation.mjs';
+import { checkRecovery } from '../../backend/store/canonical.mjs';
 
 export { createIndexerSource } from './source.mjs';
 export { createVerifiedTerminalSource } from './terminal.mjs';
@@ -30,8 +31,40 @@ export class Projections {
     const version = this.#db.prepare('PRAGMA user_version').get().user_version;
     if (version === 0) this.#transaction(() => this.#db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8')));
     else if (version !== PROJECTION_VERSION) { this.close(); fail('SCHEMA_MISMATCH'); }
+    this.#db.exec(`CREATE TABLE IF NOT EXISTS canonical_recoveries(id TEXT PRIMARY KEY,payload TEXT NOT NULL,complete INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS orphaned_terminals(recovery_id TEXT NOT NULL,entry_id INTEGER NOT NULL,body TEXT NOT NULL,awards TEXT NOT NULL,PRIMARY KEY(recovery_id,entry_id));
+      CREATE TABLE IF NOT EXISTS replay_quarantines(entry_id INTEGER PRIMARY KEY,recovery_id TEXT NOT NULL);`);
   }
   close() { this.#started = false; this.#db.close(); if (this.#ownsSource) this.#source.close(); }
+  /** Private indexer sink. Preserve withdrawn proof and prevent reused entry IDs promoting it. */
+  reconcileCanonicalRecovery(recovery) {
+    const encoded = checkRecovery(recovery);
+    return this.#transaction(() => {
+      const old = this.#one('SELECT payload FROM canonical_recoveries WHERE id=?', recovery.id);
+      if (old) { if (old.payload !== encoded) fail('RECOVERY_CONFLICT'); return { reconciled: true }; }
+      this.#run('INSERT INTO canonical_recoveries(id,payload) VALUES (?,?)', recovery.id, encoded);
+      for (const e of recovery.entries) {
+        const terminal = this.#one('SELECT body FROM terminals WHERE entry_id=?', Number(e.entryId));
+        if (terminal) {
+          const awards = this.#all('SELECT * FROM awards WHERE entry_id=?', Number(e.entryId));
+          this.#run('INSERT INTO orphaned_terminals VALUES (?,?,?,?)', recovery.id, Number(e.entryId), terminal.body, JSON.stringify(awards));
+        }
+        if (e.seedReleased || terminal) this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?)', Number(e.entryId), recovery.id);
+        this.#run('DELETE FROM awards WHERE entry_id=?', Number(e.entryId));
+        this.#run('DELETE FROM terminals WHERE entry_id=?', Number(e.entryId));
+        this.#run('DELETE FROM terminal_jobs WHERE entry_id=?', Number(e.entryId));
+      }
+      return { reconciled: true };
+    });
+  }
+  completeCanonicalRecovery(recovery) {
+    checkRecovery(recovery);
+    if (!this.#one('SELECT 1 FROM canonical_recoveries WHERE id=?', recovery.id)) fail('RECOVERY_UNKNOWN');
+    const result = this.sync({ limit: 500 });
+    if (!result.caughtUp) return { complete: false };
+    this.#run('UPDATE canonical_recoveries SET complete=1 WHERE id=?', recovery.id);
+    return { complete: true };
+  }
   #one(sql, ...a) { return this.#db.prepare(sql).get(...a); }
   #all(sql, ...a) { return this.#db.prepare(sql).all(...a); }
   #run(sql, ...a) { return this.#db.prepare(sql).run(...a); }
@@ -308,6 +341,7 @@ export class Projections {
    */
   async refreshTerminal(entryId) {
     uint(entryId, Number.MAX_SAFE_INTEGER, 1);
+    if (this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', Number(entryId))) fail('SEED_REORGED');
     if (!this.#terminal) return missing('TERMINAL_SOURCE_UNAVAILABLE');
     if (this.#busy) return missing('TERMINAL_WORKER_BUSY');
     const before = this.entry(entryId);
@@ -316,6 +350,7 @@ export class Projections {
     this.#busy = true;
     try {
       const fact = await this.#terminal.verify(sessionIdOf(entryId));
+      if (this.#one('SELECT 1 FROM replay_quarantines WHERE entry_id=?', Number(entryId))) fail('SEED_REORGED');
       const after = this.entry(entryId);
       if (after.status !== 'ok' || after.snapshot !== before.snapshot || !after.data || after.data.eventId !== expected.eventId) fail('SOURCE_CHANGED');
       if (fact.entryId !== entryId || fact.wallet !== expected.wallet || fact.epoch !== expected.epoch || fact.royal !== expected.royal ||

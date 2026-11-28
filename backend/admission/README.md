@@ -42,3 +42,9 @@ Run `node backend/admission/check.mjs` from the repository root. This check uses
 The vendored recovery dependency is the unmodified JavaScript entry point and MIT license from `@noble/secp256k1@2.3.0`. The upstream npm tarball SHA-256 is `275ddff241df275379eab88190f3400cd0ef5c5172de9b5acd711bc7bc67c280`. The local wrapper accepts canonical Ethereum signatures and uses noble's projective recovery. The previous unsafe test signing helper was removed. Tests sign with noble using public synthetic fixture keys.
 
 A quote already delivered to a buyer remains subject to the deployed ledger's on-chain validity rules through its signed expiry. A later policy change or finality incident stops further release through admission.
+
+## Canonical recovery
+
+The private indexer binding now exposes `reconcileCanonicalRecovery(recovery)` and `completeCanonicalRecovery(recovery)`. Use the exact [four-sink coordinator protocol](../../docs/canonical-recovery/README.md). Admission-use history retains every old occurrence and its revocation. Re-mined uses with different canonical evidence are accepted only after the old use is revoked. An exact revoked use cannot be redelivered as new. Quotes stay consumed; revocation never reissues their nonce or old signed quote.
+
+`openUsedGameSeed` requires an active canonical use, writes an exposure marker before asynchronous custody access, and rechecks it afterward. A reorged exposed digest stays quarantined permanently, including on restart. Existing game uses from pre-exposure-marker databases migrate conservatively as exposed. The runtime must use `createRuntimeEntryResolver`: it commits the entry/seed-block exposure intent before opening custody, then revalidates before release. Do not call custody directly to start a replacement run. Private verifier reads follow the already reserved run evidence.

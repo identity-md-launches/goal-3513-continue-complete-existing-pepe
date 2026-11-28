@@ -3,7 +3,7 @@
 // addresses are derived from labels so no real address is invented.
 import { keccakText } from '../../../backend/protocol/hashing.mjs';
 import { RULES_HASH } from '../../../backend/protocol/rules.mjs';
-import { encodeLog, encodeWord, SELECTORS, MAINNET_IMD, SINK, DEV, ADMISSION_TUPLE, decodeWord } from '../abi.mjs';
+import { encodeLog, encodeWord, SELECTORS, MAINNET_IMD, SINK, DEV, ADMISSION_TUPLE, decodeWord, decodeLog } from '../abi.mjs';
 
 export const label = (s) => keccakText(`indexer-test:${s}`);
 export const testAddress = (s) => '0x' + label(s).slice(26);
@@ -89,6 +89,7 @@ export class FakeChain {
     const word = (t, v) => '0x' + encodeWord(t, v);
     if (to === this.verifier && sel === SELECTORS.RULES_HASH) return word('bytes32', this.overrides.verifierRulesHash ?? RULES_HASH);
     if (to !== this.arcade || blockNumber < this.deployBlock) return '0x';
+    const events = this.blocks.slice(0, blockNumber + 1).flatMap(b => b.txs.flatMap(t => t.logs.filter(l => l.address === this.arcade).map(decodeLog)));
     switch (sel) {
       case SELECTORS.IMD: return word('address', this.overrides.imd ?? this.imd);
       case SELECTORS.VERIFIER: return word('address', this.verifier);
@@ -97,6 +98,8 @@ export class FakeChain {
       case SELECTORS.SINK: return word('address', SINK);
       case SELECTORS.DEV: return word('address', DEV);
       case SELECTORS.lastEntryId: return word('uint256', [...this.#entries(blockNumber).keys()].at(-1) ?? 0n);
+      case SELECTORS.liabilities: return word('uint256', events.reduce((sum, { name, args: a }) =>
+        sum + (name === 'Distributed' ? BigInt(a.jackpot) : name === 'DonationAbsorbed' ? BigInt(a.amount) : name === 'WeekSettled' ? -BigInt(a.amount) : 0n), 0n));
       case SELECTORS.entryOf: {
         const e = this.#entries(blockNumber).get(BigInt(decodeWord('uint256', arg)));
         const z = '0x' + '00'.repeat(32);
@@ -106,11 +109,40 @@ export class FakeChain {
         return '0x' + [encodeWord('address', t.wallet), encodeWord('uint64', t.epoch), encodeWord('bool', t.royal), encodeWord('bool', false),
           encodeWord('uint64', t.entryBlock), encodeWord('uint256', t.skin), encodeWord('bytes32', t.seedCommitment), encodeWord('bytes32', t.rulesHash)].join('');
       }
-      case SELECTORS.weekOf: return '0x' + ['uint256', 'uint256', 'uint256', 'bool'].map(t => encodeWord(t, t === 'bool' ? false : 0)).join('');
+      case SELECTORS.skinMask: {
+        const wallet = decodeWord('address', arg);
+        return word('uint256', events.filter(e => e.name === 'SkinPurchased' && e.args.wallet === wallet)
+          .reduce((mask, e) => mask | (1n << BigInt(e.args.sku)), 0n));
+      }
+      case SELECTORS.royalEpochPlusOne: {
+        const wallet = decodeWord('address', arg);
+        const last = events.filter(e => e.name === 'RoyalPurchased' && e.args.wallet === wallet).at(-1);
+        return word('uint256', last ? BigInt(last.args.epoch) + 1n : 0n);
+      }
+      case SELECTORS.weekOf: {
+        const epoch = decodeWord('uint256', arg);
+        let pot = 0n, bestEntryId = 0n, bestMeters = 0n, settled = false;
+        for (const { name, args: a } of events) {
+          if (a.epoch === epoch) {
+            if (name === 'Distributed') pot += BigInt(a.jackpot);
+            if (name === 'DonationAbsorbed') pot += BigInt(a.amount);
+            if (name === 'ScoreRecorded' && (!bestEntryId || BigInt(a.distanceMeters) > bestMeters ||
+                (BigInt(a.distanceMeters) === bestMeters && BigInt(a.entryId) < bestEntryId))) {
+              bestEntryId = BigInt(a.entryId); bestMeters = BigInt(a.distanceMeters);
+            }
+            if (name === 'WeekSettled') { pot = 0n; settled = true; }
+          }
+          if (name === 'JackpotRolledOver') {
+            if (a.toEpoch === epoch) pot += BigInt(a.amount);
+            if (a.fromEpoch === epoch) { pot = 0n; settled = true; }
+          }
+        }
+        return '0x' + [encodeWord('uint256', pot), encodeWord('uint256', bestEntryId), encodeWord('uint256', bestMeters), encodeWord('bool', settled)].join('');
+      }
       default: throw rpcErr(3, 'execution reverted');
     }
   }
-  #rpcBlock(b) { return b && { number: qty(b.number), hash: b.hash, parentHash: b.parentHash, timestamp: qty(b.timestamp), transactions: [] }; }
+  #rpcBlock(b) { return b && { number: qty(b.number), hash: b.hash, parentHash: b.parentHash, timestamp: qty(b.timestamp), transactions: b.txs.map(t => t.hash) }; }
   #rpcLog(b, t, l) { return { address: l.address, blockNumber: qty(b.number), blockHash: b.hash, transactionHash: t.hash, transactionIndex: qty(t.txIndex), logIndex: qty(l.logIndex), topics: l.topics, data: l.data, removed: false }; }
   #findTx(h) { for (const b of this.blocks) for (const t of b.txs) if (t.hash === h) return [b, t]; return [null, null]; }
 
@@ -140,7 +172,7 @@ export class FakeChain {
       }
       case 'eth_getTransactionReceipt': {
         const [b, t] = this.#findTx(params[0]); if (!t) return null;
-        return { transactionHash: t.hash, blockHash: b.hash, blockNumber: qty(b.number), status: qty(t.status), to: t.to, logs: t.logs.map(l => this.#rpcLog(b, t, l)) };
+        return { transactionHash: t.hash, transactionIndex: qty(t.txIndex), blockHash: b.hash, blockNumber: qty(b.number), status: qty(t.status), to: t.to, logs: t.logs.map(l => this.#rpcLog(b, t, l)) };
       }
       case 'eth_getTransactionByHash': {
         const [b, t] = this.#findTx(params[0]); if (!t) return null;

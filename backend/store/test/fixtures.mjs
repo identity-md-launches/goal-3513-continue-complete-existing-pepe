@@ -41,7 +41,7 @@ export function fixture(t) {
   const dir = mkdtempSync('test/scratch/session-store-');
   const path = join(dir, 'paid.sqlite');
   let now = 1000, blocked = null;
-  const opts = { ...options, clock: () => now, authorize: kind => kind !== blocked };
+  const opts = { ...options, clock: () => now, authorize: kind => kind !== blocked, canonicalGuard: () => true };
   let store = new SessionStore(path, opts);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   return { path, get s() { return store; }, time(value) { now = value; }, block(kind) { blocked = kind; },

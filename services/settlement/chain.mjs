@@ -151,7 +151,7 @@ export class SettlementChain {
     if (!found) fail('SCORE_EVENT_MISSING');
     const marginSeconds = Number(score.expiry) + 1 - (await this.quorum.blockByNumber(found.blockNumber)).timestamp;
     if (marginSeconds <= 0) fail('SCORE_EVENT_LATE');
-    return { hash: found.transactionHash, blockHash: found.blockHash, marginSeconds };
+    return { hash: found.transactionHash, blockHash: found.blockHash, blockNumber: found.blockNumber, marginSeconds };
   }
 
   matchesScore(args, score) {

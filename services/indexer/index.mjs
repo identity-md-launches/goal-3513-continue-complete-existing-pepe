@@ -11,6 +11,8 @@ import {
 import { JsonRpcClient, ProviderQuorum, RpcError } from './rpc.mjs';
 import { openIndexerDb, transaction } from './db.mjs';
 import { validateConfig, configFromEnv } from './config.mjs';
+import { makeRecovery, recoveryBody, RECOVERY_SINKS } from '../../backend/store/canonical.mjs';
+import { epochOf } from '../../backend/protocol/schedule.mjs';
 import { admissionDigest, canonicalJSON, seedCommitment, SEED_BLOCK_OFFSET } from '../../backend/protocol/hashing.mjs';
 
 export { JsonRpcClient, ProviderQuorum, RpcError, validateConfig, configFromEnv };
@@ -57,6 +59,23 @@ export class ChainIndexer {
     this.#db = openIndexerDb(this.#cfg.databasePath);
   }
   get config() { return this.#cfg; }
+  /** Assembly binds these after constructing the projection/settlement adapters. Never public HTTP. */
+  attachRecoverySinks(sinks) {
+    for (const name of RECOVERY_SINKS) if (sinks[name]) this.#sinks[name] = sinks[name];
+  }
+  canonicalStatus() {
+    const pending = this.#get("SELECT COUNT(*) AS n FROM recoveries WHERE status='pending'").n;
+    const deliveries = this.#get("SELECT COUNT(*) AS n FROM outbox WHERE status='pending'").n;
+    const blocked = this.#meta('recovery_blocked') ?? null;
+    const auditPending = Number(this.#meta('receipt_audit_block') ?? this.#cfg.deploymentBlock - 1) < (this.#cursor()?.number ?? this.#cfg.deploymentBlock - 1);
+    const ready = this.#started && !blocked && !pending && !deliveries && !auditPending && !this.#lastError && this.#freshness().status === 'ok';
+    return { ready, pending, deliveries, blocked, auditPending };
+  }
+  #requireReconciled() {
+    const blocked = this.#meta('recovery_blocked');
+    if (blocked) fail(blocked);
+    if (this.#get("SELECT 1 FROM recoveries WHERE status='pending'")) fail('CANONICAL_RECOVERY_PENDING');
+  }
   close() { this.#db.close(); }
 
   #get(sql, ...a) { return this.#db.prepare(sql).get(...a); }
@@ -133,6 +152,8 @@ export class ChainIndexer {
       const cur = this.#cursor();
       if (cur && head.number < cur.number) return { status: 'regressed', chainId: this.#cfg.chainId };
       this.#requireStarted();
+      this.#requireReconciled();
+      if (!this.canonicalStatus().ready || cur.number !== head.number) fail('CANONICAL_NOT_READY');
       if ((await this.#q.blockByNumber(cur.number)).hash !== cur.hash) fail('CANONICAL_MISMATCH', 'sync required before issuing admissions');
       await this.#assertCanonical(head);
       return { status: 'agreed', chainId: this.#cfg.chainId, blockNumber: head.number, blockHash: head.hash, timestamp: head.timestamp, observedAt: Math.floor(this.#clock() / 1000) };
@@ -164,12 +185,15 @@ export class ChainIndexer {
   }
 
   async #sync(maxPages) {
+    if (this.#meta('recovery_blocked')) fail(this.#meta('recovery_blocked'));
     const head = await this.#agreedHead();
     let cur = this.#cursor();
     if (head.number < cur.number) fail('FINALITY_REGRESSION', `agreed finalized ${head.number} is below cursor ${cur.number}`);
     const reorgs = [];
     const canon = await this.#q.blockByNumber(cur.number);
     if (canon.hash !== cur.hash) { reorgs.push(await this.#rollback(cur.number, cur.hash, canon.hash)); cur = this.#cursor(); }
+    if (!await this.#auditStored(maxPages)) return { head, cursor: cur, pages: 0, logs: 0, caughtUp: false, reorgs,
+      delivery: { delivered: 0, failed: 0, waiting: 0 }, canonicalReady: false, reason: 'RECEIPT_AUDIT_PENDING' };
     let pages = 0, logsIndexed = 0;
     while (cur.number < head.number && pages < maxPages) {
       const from = cur.number + 1;
@@ -181,14 +205,21 @@ export class ChainIndexer {
         if (logs) break;
         to = from + Math.floor((to - from) / 2);
       }
-      const first = await this.#q.blockByNumber(from);
-      if (first.parentHash !== cur.hash) fail('CANONICAL_MISMATCH', 'page no longer extends cursor');
-      if (from === to && first.hash !== end.hash) fail('CANONICAL_MISMATCH', 'page changed during log read');
-      const blocks = new Map([[from, first], [to, end]]);
-      const blockAt = async (n) => { if (!blocks.has(n)) blocks.set(n, await this.#q.blockByNumber(n)); return blocks.get(n); };
-      for (const l of logs) if ((await blockAt(l.blockNumber)).hash !== l.blockHash) fail('RPC_DISAGREEMENT', `log ${lid(l)} is not in the agreed canonical block ${l.blockNumber}`);
+      const blocks = new Map(), receiptLogs = [];
+      let parent = cur.hash;
+      for (let n = from; n <= to; n++) {
+        const { block, logs: allLogs } = await this.#q.completeBlock(n);
+        if (block.parentHash !== parent) fail('CANONICAL_MISMATCH', 'page no longer extends cursor');
+        parent = block.hash; blocks.set(n, block);
+        receiptLogs.push(...allLogs.filter(l => l.address === this.#cfg.arcade && EVENT_TOPICS.has(l.topics[0])));
+      }
+      if (parent !== end.hash) fail('CANONICAL_MISMATCH', 'page changed during receipt read');
+      if (canonicalJSON(logs, 16 << 20) !== canonicalJSON(receiptLogs, 16 << 20)) {
+        fail('MISSED_LOGS', 'log query differs from complete block receipts');
+      }
       const facts = await this.#gather(logs, head);
       const lastEntry = decodeSingle('uint256', await this.#q.call(this.#cfg.arcade, encodeCall('lastEntryId'), end.hash));
+      const views = await this.#contractViews(facts, end);
       await this.#assertCanonical(end);
       await this.#assertCanonical(head);
       transaction(this.#db, () => {
@@ -198,14 +229,92 @@ export class ChainIndexer {
         for (const f of facts) this.#apply(f);
         const indexed = this.#get('SELECT MAX(entry_id) AS id FROM entries').id ?? 0;
         if (String(indexed) !== lastEntry) fail('MISSED_LOGS', 'indexed last entry differs from finalized lastEntryId');
+        this.#checkViews(views);
         this.#setMeta('cursor_block', to); this.#setMeta('cursor_hash', end.hash);
+        this.#setMeta('receipt_audit_block', to);
       });
       cur = { number: to, hash: end.hash }; pages++; logsIndexed += logs.length;
     }
     await this.#assertCanonical(head);
+    if (cur.number === head.number) {
+      this.#checkViews(await this.#contractViews([], head));
+      await this.#assertCanonical(head);
+    }
     const delivery = await this.#drain();
     this.#lastSync = { blockNumber: cur.number, blockHash: cur.hash, head: { number: head.number, hash: head.hash }, observedAt: this.#clock() };
-    return { head: { number: head.number, hash: head.hash }, cursor: cur, pages, logs: logsIndexed, caughtUp: cur.number === head.number, reorgs, delivery };
+    await this.#completeRecoveries(cur.number === head.number);
+    return { head: { number: head.number, hash: head.hash }, cursor: cur, pages, logs: logsIndexed, caughtUp: cur.number === head.number, reorgs, delivery, canonicalReady: this.canonicalStatus().ready };
+  }
+
+  /** Upgrades audit the existing journal in bounded pages before any new delivery or readiness. */
+  async #auditStored(maxPages) {
+    let n = Number(this.#meta('receipt_audit_block') ?? this.#cfg.deploymentBlock - 1);
+    const cursor = this.#cursor();
+    for (let page = 0; n < cursor.number && page < maxPages; page++) {
+      const to = Math.min(cursor.number, n + this.#cfg.pageBlocks);
+      const receipts = [], blocks = [];
+      let parent = (await this.#q.blockByNumber(n)).hash;
+      for (let height = n + 1; height <= to; height++) {
+        const { block, logs } = await this.#q.completeBlock(height);
+        if (block.parentHash !== parent) fail('CANONICAL_MISMATCH');
+        parent = block.hash;
+        blocks.push(block);
+        receipts.push(...logs.filter(l => l.address === this.#cfg.arcade && EVENT_TOPICS.has(l.topics[0])));
+      }
+      const stored = this.#all('SELECT * FROM logs WHERE block_number>? AND block_number<=? ORDER BY block_number,log_index', n, to)
+        .map(r => ({ ...JSON.parse(r.raw_json), blockHash: r.block_hash, transactionIndex: r.tx_index, logIndex: r.log_index }));
+      if (canonicalJSON(receipts, 16 << 20) !== canonicalJSON(stored, 16 << 20)) fail('MISSED_LOGS', 'existing journal fails complete receipt audit');
+      await this.#assertCanonical(cursor);
+      transaction(this.#db, () => {
+        for (const block of blocks) this.#run('INSERT OR REPLACE INTO blocks VALUES (?,?,?,?)', block.number, block.hash, block.parentHash, block.timestamp);
+        this.#setMeta('receipt_audit_block', to);
+      });
+      n = to;
+    }
+    return n === cursor.number;
+  }
+
+  async #contractViews(facts, block) {
+    const wallets = new Set(this.#all('SELECT DISTINCT wallet FROM admissions').map(r => r.wallet));
+    const epochs = new Set(this.#all(`SELECT epoch FROM distributions UNION SELECT epoch FROM donations
+      UNION SELECT epoch FROM settlements UNION SELECT to_epoch FROM settlements WHERE to_epoch IS NOT NULL`).map(r => r.epoch));
+    epochs.add(String(epochOf(block.timestamp)));
+    for (const f of facts) {
+      if (f.args.wallet) wallets.add(f.args.wallet);
+      for (const k of ['epoch', 'fromEpoch', 'toEpoch']) if (f.args[k] !== undefined) epochs.add(f.args[k]);
+    }
+    const inventory = [], weeks = [];
+    for (const wallet of wallets) {
+      const read = name => this.#q.call(this.#cfg.arcade, encodeCall(name, ['address'], [wallet]), block.hash);
+      inventory.push({ wallet, mask: decodeSingle('uint256', await read('skinMask')),
+        royal: decodeSingle('uint256', await read('royalEpochPlusOne')) });
+    }
+    for (const epoch of epochs) weeks.push({ epoch,
+      ...decodeWeek(await this.#q.call(this.#cfg.arcade, encodeCall('weekOf', ['uint256'], [epoch]), block.hash)) });
+    const liabilities = decodeSingle('uint256', await this.#q.call(this.#cfg.arcade, encodeCall('liabilities'), block.hash));
+    return { inventory, weeks, liabilities };
+  }
+
+  #checkViews({ inventory, weeks, liabilities }) {
+    const totals = this.#all(`SELECT jackpot AS amount FROM distributions UNION ALL SELECT amount FROM donations
+      UNION ALL SELECT '-' || amount AS amount FROM settlements WHERE kind='won'`);
+    if (String(totals.reduce((sum, r) => sum + BigInt(r.amount), 0n)) !== liabilities) fail('CONTRACT_VIEW_MISMATCH', 'global liabilities differ from finalized contract view');
+    for (const { wallet, mask, royal } of inventory) {
+      const indexed = this.#all('SELECT sku FROM skins WHERE wallet=?', wallet).reduce((m, r) => m | (1n << BigInt(r.sku)), 0n);
+      const last = this.#get('SELECT epoch FROM royals WHERE wallet=? ORDER BY block_number DESC,log_index DESC LIMIT 1', wallet);
+      if (String(indexed) !== mask || String(last ? BigInt(last.epoch) + 1n : 0n) !== royal) {
+        fail('CONTRACT_VIEW_MISMATCH', 'skin/Royal inventory differs from finalized contract view');
+      }
+    }
+    for (const w of weeks) {
+      const settled = !!this.#get('SELECT 1 FROM settlements WHERE epoch=?', w.epoch);
+      const leader = this.#get('SELECT entry_id,distance FROM scores WHERE epoch=? ORDER BY distance DESC,entry_id ASC LIMIT 1', w.epoch);
+      const contributions = this.#all(`SELECT jackpot AS amount FROM distributions WHERE epoch=?
+        UNION ALL SELECT amount FROM donations WHERE epoch=? UNION ALL SELECT amount FROM settlements WHERE to_epoch=?`, w.epoch, w.epoch, w.epoch);
+      const pot = settled ? 0n : contributions.reduce((s, r) => s + BigInt(r.amount), 0n);
+      if (w.pot !== String(pot) || w.settled !== settled || w.bestEntryId !== String(leader?.entry_id ?? 0) ||
+          w.bestMeters !== String(leader?.distance ?? 0)) fail('CONTRACT_VIEW_MISMATCH', 'week pot/leader/settlement differs from finalized contract view');
+    }
   }
 
   /** Decode a page and fetch per-transaction facts (receipt, calldata, entryOf) from both providers. */
@@ -371,69 +480,127 @@ export class ChainIndexer {
   }
 
   // ---------------------------------------------------------------- reorg
-  /** Find the newest stored block that is still canonical, delete everything above it, and quarantine. */
+  /** Rollback and its durable recovery journal commit together. No sink can erase historical proof. */
   async #rollback(mismatchBlock, storedHash, canonicalHash) {
     const initial = this.#cursor();
     const stored = this.#all('SELECT number, hash FROM blocks WHERE number < ? ORDER BY number DESC LIMIT ?', mismatchBlock, MAX_REORG_WALK);
     let fork = null;
-    for (const b of stored) { if ((await this.#q.blockByNumber(b.number)).hash === b.hash) { fork = b; break; } }
-    if (!fork) fail('REORG_TOO_DEEP', `no canonical stored ancestor below ${mismatchBlock}; rebuild the database from the deployment block`);
+    for (const b of stored) if ((await this.#q.blockByNumber(b.number)).hash === b.hash) { fork = { ...b }; break; }
+    if (!fork) {
+      this.#setMeta('recovery_blocked', 'REORG_TOO_DEEP');
+      fail('REORG_TOO_DEEP', 'no canonical stored ancestor; paid operations and pruning remain closed');
+    }
     const now = this.#clock();
-    const affected = transaction(this.#db, () => {
+    return transaction(this.#db, () => {
       const current = this.#cursor();
-      if (current.number !== initial.number || current.hash !== initial.hash) fail('CURSOR_CHANGED', 'another writer advanced the index');
-      const above = (t, cols) => this.#all(`SELECT ${cols} FROM ${t} WHERE block_number > ?`, fork.number);
-      const entries = this.#all(`
-        SELECT e.entry_key, e.entry_id, e.block_hash, e.tx_hash, e.log_index, e.block_number,
-               s.block_hash AS seed_hash, s.block_number AS seed_number
+      if (current.number !== initial.number || current.hash !== initial.hash) fail('CURSOR_CHANGED');
+      const rows = this.#all(`SELECT e.*,s.block_hash AS seed_hash,s.block_number AS seed_number
         FROM entries e LEFT JOIN seed_releases s ON s.entry_key=e.entry_key
-        WHERE e.block_number > ? OR (s.block_number > ? AND NOT EXISTS (
-          SELECT 1 FROM outbox WHERE kind='reorg' AND subject=e.entry_key
-        ))
-      `, fork.number, fork.number);
-      const out = { entries: entries.map(e => e.entry_key), admissions: above('admissions', 'id').map(r => r.id), scores: above('scores', 'entry_id').map(r => r.entry_id),
-        settlements: above('settlements', 'epoch').map(r => r.epoch), logs: above('logs', 'COUNT(*) AS n')[0].n };
-      for (const t of ['entries', 'admissions', 'skins', 'royals', 'distributions', 'scores', 'settlements', 'donations', 'logs', 'blocks']) {
+        WHERE e.block_number>? OR s.block_number>?`, fork.number, fork.number);
+      const generation = this.#get('SELECT COALESCE(MAX(id),0)+1 AS n FROM reorgs').n;
+      const entries = rows.map(e => ({ entryKey: e.entry_key, entryId: String(e.entry_id), digest: e.admission_digest,
+        seedCommitment: e.seed_commitment, seedReleased: e.seed_hash !== null, blockHash: e.block_hash,
+        evidence: { reason: e.block_number > fork.number ? 'canonical-mismatch' : 'seed-block-reorg',
+          chainId: this.#cfg.chainId, ledger: this.#cfg.arcade, entryId: String(e.entry_id),
+          orphanedBlockHash: e.block_number > fork.number ? e.block_hash : e.seed_hash,
+          seedBlockNumber: e.seed_number, txHash: e.tx_hash, logIndex: e.log_index, forkBlock: fork.number, mismatchBlock } }));
+      const admissions = this.#all('SELECT * FROM admissions WHERE block_number>?', fork.number).filter(a => a.digest).map(a => ({
+        digest: a.digest, useEvidence: canonicalJSON({ chainId: this.#cfg.chainId, ledger: this.#cfg.arcade,
+          blockHash: a.block_hash, blockNumber: a.block_number, txHash: a.tx_hash, logIndex: a.log_index,
+          action: a.action, entryId: String(a.entry_id) }) }));
+      const settlements = this.#all("SELECT payload_json FROM outbox WHERE kind='settlement' AND block_number>? AND status<>'cancelled'", fork.number)
+        .map(r => JSON.parse(r.payload_json));
+      const recovery = makeRecovery({ generation, chainId: this.#cfg.chainId, ledger: this.#cfg.arcade, fork,
+        mismatch: { number: mismatchBlock, storedHash, canonicalHash }, entries, admissions, settlements,
+        orphanedBlocks: this.#all('SELECT hash FROM blocks WHERE number>? ORDER BY number', fork.number).map(r => r.hash) });
+      this.#run("INSERT INTO recoveries VALUES (?,?,?,'pending',?)", recovery.id, generation, recoveryBody(recovery), now);
+      for (const row of this.#all('SELECT * FROM logs WHERE block_number>?', fork.number)) {
+        this.#run('INSERT INTO orphaned_logs VALUES (?,?,?)', recovery.id, row.id, recoveryBody({ ...row }));
+      }
+      for (const e of entries) if (e.seedReleased) this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?,?,?)',
+        Number(e.entryId), e.seedCommitment, e.digest, recovery.id);
+      const affected = { entries: entries.map(e => e.entryKey), admissions: admissions.map(a => a.digest),
+        settlements: settlements.map(s => s.epoch), logs: this.#get('SELECT COUNT(*) AS n FROM logs WHERE block_number>?', fork.number).n };
+      for (const t of ['entries','admissions','skins','royals','distributions','scores','settlements','donations','logs','blocks']) {
         this.#run(`DELETE FROM ${t} WHERE ${t === 'blocks' ? 'number' : 'block_number'} > ?`, fork.number);
       }
-      this.#run("UPDATE outbox SET status='cancelled', updated_at=? WHERE status='pending' AND kind<>'reorg' AND block_number > ?", now, fork.number);
-      for (const e of entries) {
-        const purchaseOrphaned = e.block_number > fork.number;
-        const orphanedHash = purchaseOrphaned ? e.block_hash : e.seed_hash;
-        this.#enqueue(`reorg:${orphanedHash}:${e.entry_key}`, 'reorg', e.entry_key, { entryKey: e.entry_key, evidence: {
-          reason: purchaseOrphaned ? 'canonical-mismatch' : 'seed-block-reorg', chainId: this.#cfg.chainId, ledger: this.#cfg.arcade,
-          entryId: String(e.entry_id), orphanedBlockHash: orphanedHash, seedBlockNumber: e.seed_number,
-          txHash: e.tx_hash, logIndex: e.log_index, forkBlock: fork.number, mismatchBlock } }, fork.number);
-      }
+      this.#run("UPDATE outbox SET status='cancelled',updated_at=? WHERE kind<>'reorg' AND block_number>?", now, fork.number);
       this.#setMeta('cursor_block', fork.number); this.#setMeta('cursor_hash', fork.hash);
-      this.#run('INSERT INTO reorgs (detected_at, fork_block, mismatch_block, stored_hash, canonical_hash, affected_json) VALUES (?,?,?,?,?,?)',
-        now, fork.number, mismatchBlock, storedHash, canonicalHash, canonicalJSON(out));
-      return out;
+      this.#setMeta('receipt_audit_block', Math.min(fork.number, Number(this.#meta('receipt_audit_block') ?? this.#cfg.deploymentBlock - 1)));
+      this.#run('INSERT INTO reorgs (detected_at,fork_block,mismatch_block,stored_hash,canonical_hash,affected_json) VALUES (?,?,?,?,?,?)',
+        now, fork.number, mismatchBlock, storedHash, canonicalHash, canonicalJSON(affected));
+      return { recoveryId: recovery.id, forkBlock: fork.number, mismatchBlock, ...affected };
     });
-    return { forkBlock: fork.number, mismatchBlock, ...affected };
+  }
+
+  async #revokeRecoveries() {
+    let ready = true;
+    for (const row of this.#all("SELECT * FROM recoveries WHERE status='pending' ORDER BY generation")) {
+      const recovery = JSON.parse(row.payload);
+      for (const name of RECOVERY_SINKS) {
+        if (this.#get("SELECT 1 FROM recovery_acks WHERE recovery_id=? AND sink=? AND phase='revoke'", row.id, name)) continue;
+        try {
+          const sink = this.#sinks[name];
+          if (typeof sink?.reconcileCanonicalRecovery !== 'function') { ready = false; continue; }
+          const ack = await sink.reconcileCanonicalRecovery(recovery);
+          if (ack?.reconciled !== true) { ready = false; continue; }
+          transaction(this.#db, () => {
+            for (const e of recovery.entries) if (ack.quarantinedEntries?.includes(e.entryId) || ack.quarantinedDigests?.includes(e.digest)) {
+              this.#run('INSERT OR IGNORE INTO replay_quarantines VALUES (?,?,?,?)', Number(e.entryId), e.seedCommitment, e.digest, recovery.id);
+            }
+            this.#run("INSERT OR IGNORE INTO recovery_acks VALUES (?,?,'revoke',?)", row.id, name, this.#clock());
+          });
+        } catch (e) { ready = false; this.#setMeta('recovery_error', String(e.code ?? 'SINK_UNAVAILABLE')); }
+      }
+    }
+    return ready;
+  }
+
+  async #completeRecoveries(caughtUp) {
+    if (!caughtUp || this.#get("SELECT 1 FROM outbox WHERE status='pending'")) return;
+    if (!await this.#revokeRecoveries()) return;
+    for (const row of this.#all("SELECT * FROM recoveries WHERE status='pending' ORDER BY generation")) {
+      const recovery = JSON.parse(row.payload);
+      // Store retention releases last. Its external canonicalGuard also observes this journal.
+      for (const name of ['projections', 'settlement', 'admission', 'store']) {
+        if (this.#get("SELECT 1 FROM recovery_acks WHERE recovery_id=? AND sink=? AND phase='complete'", row.id, name)) continue;
+        try {
+          if ((await this.#sinks[name]?.completeCanonicalRecovery?.(recovery))?.complete !== true) return;
+          this.#run("INSERT OR IGNORE INTO recovery_acks VALUES (?,?,'complete',?)", row.id, name, this.#clock());
+        } catch (e) { this.#setMeta('recovery_error', String(e.code ?? 'SINK_UNAVAILABLE')); return; }
+      }
+      this.#run("UPDATE recoveries SET status='done' WHERE id=?", row.id);
+    }
   }
 
   // ---------------------------------------------------------------- delivery
   async #drain({ reorgOnly = false } = {}) {
+    if (!await this.#revokeRecoveries()) return { delivered: 0, failed: 0, waiting: this.#get("SELECT COUNT(*) AS n FROM outbox WHERE status='pending'").n };
     const filter = reorgOnly ? "AND kind='reorg'" : '';
     const items = this.#all(`SELECT * FROM outbox WHERE status='pending' ${filter}
       ORDER BY (kind='reorg') DESC, seq LIMIT ?`, MAX_OUTBOX_BATCH);
-    const blocked = new Set(); let delivered = 0, failed = 0, waiting = 0;
-    for (const it of items) {
-      if (blocked.has(it.subject)) { waiting++; continue; }
+    let delivered = 0, failed = 0, waiting = 0;
+    for (const [position, it] of items.entries()) {
       const p = JSON.parse(it.payload_json);
       const sink = it.kind === 'admission-use' ? this.#sinks.admission : this.#sinks.store;
-      if (!sink) { blocked.add(it.subject); waiting++; continue; }
+      if (!sink) { waiting += items.length - position; break; }
       try {
-        if (it.kind === 'purchase') await sink.registerPurchase({ ...p, finality: this.#eventFinality(p) });
+        if (it.kind === 'purchase') {
+          const indexed = this.#get('SELECT admission_digest FROM entries WHERE entry_id=?', Number(p.entryId));
+          const quarantine = this.#quarantined(p.entryId, p.seedCommitment, indexed?.admission_digest ?? null);
+          await (sink.reconcilePurchase ?? sink.registerPurchase).call(sink, { ...p,
+            ...(quarantine ? { replayQuarantined: true } : {}), finality: this.#eventFinality(p) });
+        }
         else if (it.kind === 'admission-use') await sink.recordAdmissionUse(p);
         else if (it.kind === 'reorg') await sink.markReorg(p.entryKey, p.evidence);
         else if (it.kind === 'settlement') await sink.recordSettledEpoch(p.epoch, { ...p.evidence, finality: this.#eventFinality(p.evidence) });
-        this.#run("UPDATE outbox SET status='done', attempts=attempts+1, last_error=NULL, updated_at=? WHERE seq=?", this.#clock(), it.seq);
+        else fail('OUTBOX_KIND');
+        this.#run("UPDATE outbox SET status='done',attempts=attempts+1,last_error=NULL,updated_at=? WHERE seq=?", this.#clock(), it.seq);
         delivered++;
       } catch (e) {
-        this.#run('UPDATE outbox SET attempts=attempts+1, last_error=?, updated_at=? WHERE seq=?', String(e.code ?? 'ERROR').slice(0, 64), this.#clock(), it.seq);
-        blocked.add(it.subject); failed++;
+        this.#run('UPDATE outbox SET attempts=attempts+1,last_error=?,updated_at=? WHERE seq=?', String(e.code ?? 'ERROR').slice(0, 64), this.#clock(), it.seq);
+        failed++; waiting += items.length - position - 1;
+        break; // Later settlement must not seal an epoch whose purchases are still undelivered.
       }
     }
     return { delivered, failed, waiting };
@@ -481,6 +648,7 @@ export class ChainIndexer {
     this.#requireStarted();
     const n = toSafe(decOf(blockNumber, 'blockNumber'), 'blockNumber');
     return this.#exclusive(async () => {
+      this.#requireReconciled();
       const head = await this.#agreedHead();
       if (n > head.number) return null;
       const cursor = this.#cursor();
@@ -488,9 +656,6 @@ export class ChainIndexer {
       const block = await this.#q.blockByNumber(n);
       await this.#assertCanonical(head);
       await this.#assertCanonical(cursor);
-      if (this.#get('SELECT 1 FROM seed_releases WHERE block_number=? AND block_hash<>?', n, block.hash)) {
-        fail('REORGED', 'a released seed at this height is no longer canonical');
-      }
       return { number: n, hash: block.hash, finalized: true };
     });
   }
@@ -499,6 +664,7 @@ export class ChainIndexer {
   async seedBlock({ wallet, entryId }) {
     this.#requireStarted();
     return this.#exclusive(async () => {
+      this.#requireReconciled();
       const head = await this.#agreedHead();
       const entry = await this.#resolveEntry(addrOf(wallet), decOf(entryId, 'entryId'), head);
       if (!entry) return { status: 'unknown' };
@@ -506,7 +672,7 @@ export class ChainIndexer {
       const cursor = this.#cursor();
       if (head.number < cursor.number) fail('FINALITY_REGRESSION');
       await this.#assertCanonical(cursor);
-      if (this.#get("SELECT 1 FROM outbox WHERE subject=? AND kind='reorg'", entry.entryKey)) fail('REORGED');
+      if (this.#quarantined(entry.entryId, entry.seedCommitment, entry.admissionDigest)) fail('REORGED');
       if (cursor.number < n) return { status: 'pending', seedBlockNumber: n, finalizedBlockNumber: head.number };
       const b = await this.#q.blockByNumber(n);
       await this.#assertCanonical(head);
@@ -514,20 +680,25 @@ export class ChainIndexer {
     });
   }
 
-  /** Called after custody opens, immediately before handing a seed to the trusted runtime. */
+  #quarantined(id, commitment, digest) {
+    return this.#get('SELECT 1 FROM replay_quarantines WHERE entry_id=? OR seed_commitment=? OR digest=?', Number(id), commitment, digest)
+      || this.#get("SELECT 1 FROM outbox WHERE subject IN (SELECT entry_key FROM entries WHERE entry_id=?) AND kind='reorg'", Number(id));
+  }
+
+  /** Reserve exposure before opening custody; revalidate immediately before handing the seed out. */
   async confirmSeedRelease({ entry, seedBlockNumber, seedBlockHash }) {
     return this.#exclusive(async () => {
       const head = await this.#agreedHead();
       const cursor = this.#cursor();
+      this.#requireReconciled();
       if (head.number < cursor.number || cursor.number < seedBlockNumber) fail('SEED_NOT_READY');
       const row = this.#get('SELECT * FROM entries WHERE entry_key=?', entry.entryKey);
       if (!row || row.block_hash !== entry.blockHash || seedBlockNumber !== row.block_number + SEED_BLOCK_OFFSET ||
-          this.#get("SELECT 1 FROM outbox WHERE subject=? AND kind='reorg'", entry.entryKey)) fail('REORGED');
+          this.#quarantined(entry.entryId, entry.seedCommitment, entry.admissionDigest)) fail('REORGED');
       const delivered = (key) => this.#get('SELECT status FROM outbox WHERE key=?', key)?.status === 'done';
       if (!delivered(`purchase:${row.block_hash}:${row.log_index}`) ||
           !delivered(`admission-use:${row.block_hash}:${row.admission_log_index}`)) fail('DELIVERY_PENDING');
       const block = await this.#q.blockByNumber(seedBlockNumber);
-      if (this.#get('SELECT 1 FROM seed_releases WHERE block_number=? AND block_hash<>?', seedBlockNumber, block.hash)) fail('REORGED');
       if (block.hash !== seedBlockHash) fail('CANONICAL_MISMATCH', 'seed block changed during read');
       await this.#assertCanonical(head);
       await this.#assertCanonical(cursor);
@@ -535,7 +706,7 @@ export class ChainIndexer {
         const prior = this.#get('SELECT block_hash FROM seed_releases WHERE entry_key=?', entry.entryKey);
         if (prior && prior.block_hash !== block.hash) fail('REORGED');
         this.#run('INSERT OR IGNORE INTO blocks VALUES (?,?,?,?)', block.number, block.hash, block.parentHash, block.timestamp);
-        this.#run('INSERT OR IGNORE INTO seed_releases VALUES (?,?,?)', entry.entryKey, block.number, block.hash);
+        this.#run('INSERT OR IGNORE INTO seed_releases VALUES (?,?,?,?,?,?)', entry.entryKey, block.number, block.hash, Number(entry.entryId), entry.seedCommitment, entry.admissionDigest);
       });
     });
   }
@@ -609,10 +780,12 @@ export class ChainIndexer {
 
   status() {
     const cur = this.#cursor();
+    const recovery = this.canonicalStatus();
     const counts = Object.fromEntries(this.#all('SELECT status, COUNT(*) AS n FROM outbox GROUP BY status').map(r => [r.status, r.n]));
+    counts.pending = (counts.pending ?? 0) + recovery.pending + (recovery.blocked || recovery.auditPending ? 1 : 0);
     const pending = this.#all("SELECT kind, subject, attempts, last_error FROM outbox WHERE status='pending' AND attempts>0 ORDER BY seq LIMIT 20");
     return { started: this.#started, providers: this.#q.names, chainId: this.#cfg.chainId, arcade: this.#cfg.arcade, cursor: cur, lastSync: this.#lastSync,
-      lastError: this.#lastError, outbox: counts, failingDeliveries: pending, reorgs: this.#get('SELECT COUNT(*) AS n FROM reorgs').n };
+      canonical: recovery, recoveryError: this.#meta('recovery_error') ?? null, lastError: this.#lastError, outbox: counts, failingDeliveries: pending, reorgs: this.#get('SELECT COUNT(*) AS n FROM reorgs').n };
   }
 }
 
@@ -628,6 +801,8 @@ export function createRuntimeEntryResolver({ indexer, admission }) {
       if (seed.status !== 'finalized') throw new IndexerError('SEED_NOT_READY');
       const e = seed.entry;
       if (!e.admissionDigest) throw new IndexerError('ADMISSION_UNLINKED', 'purchase calldata did not identify the admission digest');
+      // A crash or branch change during custody.open must never permit a second course selection.
+      await indexer.confirmSeedRelease(seed);
       const { admission: a, seedSecret } = await admission.openUsedGameSeed({ digest: e.admissionDigest });
       if (String(a.nonce) !== e.nonce || a.wallet.toLowerCase() !== e.wallet || String(a.epoch) !== e.epoch || a.rulesHash.toLowerCase() !== e.rulesHash || a.seedCommitment.toLowerCase() !== e.seedCommitment) {
         throw new IndexerError('INVARIANT_VIOLATION', 'custody admission differs from indexed entry');

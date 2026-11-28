@@ -53,12 +53,14 @@ halts if a log breaks it.
 | Table | Contents |
 | --- | --- |
 | `meta` | The deployment pin and the cursor (`cursor_block`, `cursor_hash`). |
-| `blocks` | Hashes and parents of every page boundary and log block. |
+| `blocks` | Hashes and parents of every completely checked block. |
 | `logs` | Keyed by `blockHash:logIndex`. A conflicting duplicate is an error and an identical duplicate is ignored. |
 | Projections | `entries`, `admissions`, `skins`, `royals`, `distributions`, `scores`, `settlements`, `donations`. Each row carries its block number and hash. |
 | `outbox` | Durable deliveries with unique idempotency keys: `purchase:<log>`, `admission-use:<log>`, `reorg:<log>` and `settlement:<log>`. |
 | `reorgs` | An audit record of each rollback. |
-| `seed_releases` | The permanent record of each seed block released to the runtime. |
+| `seed_releases` | Permanent exposure intent, committed before custody opens. |
+| `recoveries`, `recovery_acks` | Content-addressed recovery payloads and each sink's durable revoke/complete acknowledgements. |
+| `orphaned_logs`, `replay_quarantines` | Historical log proof and permanent replay exclusions, retained across rollback. |
 
 Each page (at most `pageBlocks` blocks) commits its logs, projections, outbox items and cursor in one SQLite
 transaction. A crash therefore resumes from the last committed page. If a provider rejects a range, or
@@ -70,18 +72,20 @@ The cursor block is checked again before every sync. Each new page must extend t
 
 On a mismatch, the indexer walks the stored hashes back to the newest block that is still canonical. Then it:
 
-1. Deletes every log and projection row above that fork block.
-2. Cancels pending deliveries from that range.
-3. Prioritizes `store.markReorg(entryKey, evidence)` for orphaned entries and runs whose released seed block was replaced.
-   The latter keep their canonical purchase projection, but their entry keys and replaced seed heights are quarantined.
-4. Resets the cursor to the fork block.
-5. Rebuilds from the new branch.
+1. Commits a recovery journal and historical copies of the orphaned logs in the same transaction as canonical rollback.
+2. Cancels deliveries from the orphaned range, including previously delivered occurrences.
+3. Requires `reconcileCanonicalRecovery(recovery)` from **store, admission, projections and settlement** before any redelivery. Missing methods, exceptions and lost acknowledgements stay pending across restart.
+4. Rebuilds the new branch. Re-mined unexposed purchases can be reconciled; released seeds and orphaned sessions stay ineligible. Reused entry IDs cannot relabel a signed orphan session.
+5. Requires `completeCanonicalRecovery(recovery)` from all four sinks after delivery and bounded projection catch-up. Store retention releases last. No ancestor latches `REORG_TOO_DEEP` across restart.
+
+See [canonical recovery and exact assembly APIs](../../docs/canonical-recovery/README.md). There is no reset/re-enable endpoint or operator-selected winner.
 
 ## Interface (`index.mjs`)
 
 ```js
 import { ChainIndexer, configFromEnv, createRuntimeEntryResolver } from './services/indexer/index.mjs';
 const indexer = new ChainIndexer({ config: configFromEnv(), sinks: { store, admission } });
+indexer.attachRecoverySinks({ projections, settlement }); // constructed using this same indexer
 await indexer.start();          // verify chain + deployment, pin DB
 await indexer.syncOnce();       // -> {head, cursor, pages, logs, caughtUp, reorgs, delivery}
 ```
@@ -90,16 +94,17 @@ await indexer.syncOnce();       // -> {head, cursor, pages, logs, caughtUp, reor
 
 - `getFinalizedHead()` is the `finalitySource` for admission. It returns
   `{status:'agreed', chainId, blockNumber, blockHash, timestamp, observedAt}` after startup and verifying the
-  stored cursor is still canonical. On failure it returns a
+  stored cursor is caught up, fully audited, canonical, and all deliveries/recoveries are complete. On failure it returns a
   status of `disagreement`, `unavailable`, `wrong-chain` or `regressed` instead.
-- `sinks.store` is a `SessionStore`. It receives `registerPurchase(p)` with the README fields plus
+- `sinks.store` is a proof-gated `SessionStore` adapter. It receives `reconcilePurchase(p)` with the README fields plus
   `finality:{tag:'finalized',blockNumber,blockHash}`, along with `markReorg(entryKey, evidence)` and
   `recordSettledEpoch(epoch, evidence)`. Purchase and settlement deliveries use the finalized event block
   as their stable finality evidence across retries.
 - `sinks.admission` is an `AdmissionService`. It receives `recordAdmissionUse({digest, useEvidence})`, where
   the evidence is canonical JSON of chain, ledger, block hash, transaction hash, log index, action and entry ID.
 - If a sink is missing or a delivery fails, the item stays `pending`. It is retried on the next sync in
-  order for each subject and appears in `status().failingDeliveries`.
+  global log order and appears in `status().failingDeliveries`. A failed purchase cannot be overtaken by a settlement.
+- `canonicalStatus()` returns `{ready,pending,deliveries,blocked,auditPending}`. `ready` is a component prerequisite, never release approval. `status().outbox.pending` includes recovery/audit holds for older readiness consumers.
 
 ### Entry resolution
 
@@ -116,7 +121,7 @@ await indexer.syncOnce();       // -> {head, cursor, pages, logs, caughtUp, reor
   runtime `chain`, whose `finalizedBlock(number)` returns `null` until finality or
   `{number, hash, finalized:true}`. The resolver opens custody only after the seed block is ready,
   verifies the preimage, checks durable purchase and admission deliveries, and rechecks the finalized
-  chain before persisting the seed release and returning the secret to the runtime.
+  chain before persisting exposure intent, opening custody, and rechecking that intent before returning the secret.
 
 ### Read models
 
@@ -147,7 +152,7 @@ await indexer.syncOnce();       // -> {head, cursor, pages, logs, caughtUp, reor
 To run the loop, use `node services/indexer/run.mjs [--once] [--interval-ms=12000]`. The runner has no sinks,
 so in production the composition root should construct `ChainIndexer` with the store and admission services.
 Run one active writer per indexer database. The store's `authorize` callback should accept `purchase`,
-`reorg` and `settlement` only from this trusted composition. Keep the admission recorder and runtime
+`reorg`, `settlement`, `canonical-recovery` and `canonical-recovery-complete` only from this trusted composition. Keep the admission recorder and runtime
 resolver private.
 
 ## Open items
@@ -156,17 +161,11 @@ resolver private.
   two provider endpoints do not exist yet. Without them the indexer refuses to start.
 - **Sepolia rehearsal is limited.** `backend/store`'s `purchaseKey` accepts only chain 1, so on Sepolia the
   store sink rejects purchases (`WRONG_CHAIN`). Indexing and read models still work.
-- **Admission has no use-revocation API.** If a finalized purchase were ever re-mined in a different block,
-  the new admission use would conflict with the recorded one (`USE_CONFLICT`). It appears in
-  `failingDeliveries` and has to be reconciled manually.
-- **The store blocks re-registration after a reorg.** `markReorg` permanently refuses the same
-  `txHash:logIndex`, so a purchase re-mined at the same position needs operator reconciliation.
-- **Orphaned settlement evidence.** The landed store has no settlement revocation API. Any delivered
-  orphaned settlement must be reconciled with the store before archival or paid operations resume.
+- **Assembly remains required.** Bind the four recovery sinks and the store's synchronous `canonicalGuard`. The old three-method store wrapper is insufficient after a reorg. See the exact API document linked above.
+- **Legacy discarded history.** Upgrades audit existing logs from complete block receipts. A pre-upgrade database with recorded reorgs latches `LEGACY_RECOVERY_REQUIRED`, because its deleted proof and downstream acknowledgements cannot be invented. Preserve all service databases for an independently reviewed recovery; deleting the DB loses exposure evidence and is unsafe.
 - **Unlinked contract-wallet admissions.** Internal call calldata is absent from standard transaction
   responses. These purchases remain visible, with a null digest, and cannot unlock runtime custody.
-- **Common-mode RPC omission.** If both providers omit an entire non-game transaction, receipt checks
-  cannot find its hash. Some omissions are detected by winner/pot reconciliation when settlement arrives.
+- **Provider trust remains.** Every agreed block's entire transaction manifest and receipts are compared with the log query, including non-game and indirect transactions. `skinMask`, `royalEpochPlusOne`, all indexed week views, the current week and global `liabilities` are reconciled at finalized hashes. This detects omissions in log queries and additional incomplete manifests when contract views disagree. Jointly fabricated manifests, receipts and matching state can still fool two providers: transaction/receipt trie roots and consensus finality are not cryptographically verified here.
 - **Deep reorgs.** If a finalized reorg has no common stored ancestor, the indexer stops with
   `REORG_TOO_DEEP`. Preserve the database and reconcile downstream purchase, seed and settlement evidence
   before replaying from the verified deployment.
@@ -178,3 +177,5 @@ Run `node services/indexer/check.mjs`. It runs the ABI-against-Solidity tests, t
 landed `backend/store` SessionStore. The indexer suite covers duplicate logs, reorgs, missed or truncated
 pages, wrong chain, RPC disagreement, restart, stale finality and the invariants. The check needs no network
 or credentials, and it writes its SQLite files under `test/scratch/indexer/`.
+
+The cross-component regression command is `node test/canonical-recovery/check.mjs`. It also runs all affected component suites. The receipt scan uses at most eight concurrent transaction-receipt reads per provider per block; mainnet throughput and archival-provider capacity still need measurement.

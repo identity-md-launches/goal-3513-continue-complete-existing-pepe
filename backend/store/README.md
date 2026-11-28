@@ -4,7 +4,7 @@
 
 ## Trusted service bindings
 
-Open `SessionStore(path, { purchaseContract, leaseMs, graceMs, clock, authorize })`. Supply the actual Ethereum mainnet purchase-emitting ledger. Defaults are a 5-second lease, a 15-second grace window and the server clock. The database pins the ledger, lease and grace settings and persists a clock high-water mark. An opener without `authorize` can migrate and inspect data. Each proof-gated write requires explicit authorization.
+Open `SessionStore(path, { purchaseContract, leaseMs, graceMs, clock, authorize, canonicalGuard })`. Supply the actual Ethereum mainnet purchase-emitting ledger. Defaults are a 5-second lease, a 15-second grace window and the server clock. The database pins the ledger, lease and grace settings and persists a clock high-water mark. An opener without `authorize` can migrate and inspect data. Each proof-gated write requires explicit authorization.
 
 `authorize(kind, facts)` is a synchronous **in-process trust boundary**. Feed it facts verified by authenticated service adapters. It must return the boolean `true` for the specific facts it accepts. Perform network and external cryptographic work before entering store transactions and bind its result to the exact operation, session and digest. The caller must separately authorize access to any method not listed below. Keep the store and secret-bearing exports behind private service interfaces.
 
@@ -51,3 +51,13 @@ Retention deliberately prioritizes paid evidence. `recordSettledEpoch(epoch,evid
 ## Local checks
 
 Run `node backend/store/check.mjs` from the repository root. It runs the v1/v2 migration and store suites against disposable SQLite files in `test/scratch/`. Fixtures cover concurrent claim and score writers, private signer persistence before KMS, input witness and terminal idempotency, corrupted evidence, abrupt exit, reorgs, recovery limits, indexed reads, compact checkpoint receipts and guarded archival. The harness uses synthetic proof adapters and no production credentials or chain deployment.
+
+## Canonical recovery (schema 4)
+
+The indexer adapter now calls `reconcilePurchase(p)` for canonical occurrence delivery. It uses the same exact `purchase` authorization facts as `registerPurchase`, and may carry `replayQuarantined:true` from the recovery journal. It returns a successful `{canonical:true,replayEligible:false,status:'quarantined',entry_key,entry_id}` acknowledgement for an exposed/orphaned session without rebinding its historical purchase. Unexposed purchases can move to a different canonical block after revocation. `registerPurchase` retains strict legacy behavior. `canonicalPurchase(entryId)` reads the separate canonical occurrence registry; historical runtime exports continue to name the original purchase.
+
+`reconcileCanonicalRecovery(recovery)` requires `authorize('canonical-recovery',{recovery})`. It atomically fences retention, withdraws old purchases/settled epochs, revokes session eligibility, and preserves history. Its acknowledgement includes permanently quarantined entry IDs. `completeCanonicalRecovery(recovery)` requires `authorize('canonical-recovery-complete',{recovery})` and is called by the indexer only after all affected sinks and delivery have reconciled. Both methods are idempotent by content-addressed recovery ID.
+
+Supply `canonicalGuard: () => indexer.canonicalStatus().ready === true` when constructing the store. It must synchronously read the same live coordinator (or an equally durable independently validated barrier); a cached deployment approval is insufficient. Missing/false guards block `listArchiveCandidates`, `prepareArchive`, and `pruneArchivedOperations` with `RETENTION_HOLD`. Local incomplete recovery also blocks them. A configured false guard blocks claim/live/attestation eligibility as well. This closes the interval between rollback committing in the indexer and a sink receiving its revocation. Archive digests, signed proof, witness evidence and orphaned settlement evidence are retained; an old settlement cannot authorize pruning after withdrawal.
+
+See [recovery protocol and assembly contract](../../docs/canonical-recovery/README.md). The added methods are private service APIs, not browser or administrator controls. There is no winner or payout override.
