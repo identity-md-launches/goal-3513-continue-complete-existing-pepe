@@ -1,84 +1,117 @@
-# PEPE RUN browser and publication review
+# Independent assembled browser retest — repair-e3
 
-**Release decision — blocked.** The free-play build ran locally. The public endpoint returned HTTP 404 “No such site,” and the configured browser fixture found that a paid entry can reach a running server session without sending any player input to it. Paid play and swap have no browser release approval.
+Reviewed 2026-11-28T19:14:47.321Z; source commit `4afe05a390d33395f58137fe9bba8ced7786dec2`. Static SHA256SUMS SHA-256: `8b04fa297cf3c610c331710b1cd9332f85b1f5d0fd3da425512a95b17c27bb36`. Source pin manifest SHA-256: `bf9e31a8e775132c15fbeec32c3814d44f97d997155ad0db9139e8fcce343c15`.
 
-Reviewed commit `5acf65cc641bbc1f5951f361d6c7a6027a8990c9`. The reviewed build contained 69 public files plus its manifest, totaling 1,636,407 bytes. The browser-review contributor worked independently of the app, renderer, media, contract, backend and deployment authors and had no production operator access. The [machine-readable report](report.json) records the build manifest digest, browser versions, assertions, frame samples, diagnostics, publication response hashes and screenshot digests.
+**freeBuildReady: false. paidRelease: false. Release approved: false.** The integrity checker can pass while gameplay findings and release blockers remain open.
 
-## Browser coverage
+This contributor changed audit tests and evidence only. The episode-2 report, checker and eight screenshots remain byte-for-byte in [episode-2](episode-2/report.md), including its original failures and source identity. New evidence never overwrites that history. No site was deployed, no release operator values were supplied, no production paid gate was opened, and no new media or deployment job was purchased. All six existing media packs were reused.
 
-- **Practice** used the built pages and assets over loopback HTTP with the repository’s static handler. The harness sent keyboard input at 1366×768 and browser touchscreen input at 393×852 and 852×393. It checked start, jump, ground contact, duck and release, collision, restart, pause, the local achievement and PB persistence across reload. No wallet or API was required. The default build displayed unavailable jackpot, verified ranking, shop purchases, Royal and swap. The 22 paid controls were disabled.
-- **Rendering** used the browser’s Canvas 2D engine with the published atlases. The viewport used the same 912×208 logical area and 800 px of look-ahead in the measured profiles. Controlled snapshots covered the 399.999/400 m and 999.999/1,000 m boundaries, the initial and final worlds, both ground-seam draws, normal and reduced motion, the 21 selectable appearances and the Royal overlay. The collision annotations come from the engine dimensions and sit on the fixture image. The red bounds cover the obstacle frames, with a 30 px gap below the overhead obstacle. A deterministic Royal engine fixture consumed one life on the first collision and died at the next collision. The browser decoded the SFX atlas and scheduled the revive cue from that engine event.
-- **Audio** checked that there were no music or SFX requests before opt-in. The probes recorded native media playback and scheduled Web Audio start, jump, duck, landing, death and best cues. The best cue was scheduled 120 ms after the end of the death cue. Mute prevented playback and new cues on restart. Listening and real device playback remain outstanding.
-- **Local security and accessibility** checked the static response CSP, `nosniff`, frame-deny headers and browser enforcement against a test-owned inline script. Focus traversal and available names for the canvas and live status were exercised before the keyboard activation failure below. A physical screen-reader pass remains outstanding.
-- **Configured flows** used a test-owned HTTPS origin routed by Playwright, built scripts and media, the repository’s EIP-1193/chain, SIWE/API and WebSocket fixtures, and the mounted projection API with controlled projection records. Chromium exercised rejected connection and signing, wrong chain, chain 1, server legal gate closed, account change, all 20 equip actions, Royal current/expired display, and finalized 1/5/10 IMD entry/skin/Royal fixture purchases. The positive leaderboard rendering fixture explicitly converts its epoch payload to a decimal string at the test transport. The unmodified request was exercised independently. Unavailable projections produced unavailable status and empty lists. The shipped swap module passed readiness checks with an approved fixture policy and with an absent policy. All wallet and backend fixture values existed only in the test.
+The exact default static build is pinned by [SHA256SUMS](SHA256SUMS); [source-manifest.json](source-manifest.json) binds the production source, backend, contracts, compiled artifacts, integration fixtures, browser harness and build tools. The checker reconstructs default build transformations, checks all emitted hashes, source file-set drift, screenshot bytes, prior-episode preservation and required test cases. It needs no Playwright installation to verify retained evidence. It does not rerun a browser or certify a release.
 
-Linux WebKit delivered trusted touch events through its browser input API even though its desktop runtime reported zero touch points. Chromium also exercised held duck with trusted touch start/end. Firefox could launch its controller but failed to open the local content page with both attempted Playwright builds. Its gameplay, media and accessibility coverage is **NOT TESTED**. A supported Firefox host is needed to repeat the browser suite in Gecko.
+## Browser execution
 
-[Chromium desktop](evidence/chromium-desktop.png) · [Chromium renderer fixtures](evidence/chromium-renderer.png) · [WebKit portrait](evidence/webkit-portrait.png) · [WebKit landscape](evidence/webkit-landscape.png) · [WebKit renderer fixtures](evidence/webkit-renderer.png)
+| Engine | Browser version | Driver | Result | Limits |
+|---|---|---|---|---|
+| chromium | 145.0.7632.6 | 1.58.2 | PASS | Headless native engine; touch is emulation |
+| firefox | unavailable | 1.58.2 | NOT TESTED | Playwright reported missing system libraries. |
+| webkit | unavailable | 1.58.2 | NOT TESTED | Playwright reported missing system libraries. |
 
-### Measured play sessions
+Chromium desktop is 1366×768 at DPR 1, portrait 393×852 and landscape 852×393 at DPR 2. Touch traces come from browser-native touchscreen taps and CDP hold/cancel, not dispatchEvent. Frame samples describe this short headless run, not sustained device performance. Screenshots show actual canvas and mounted UI; renderer composites are explicitly controlled fixtures.
 
-The measurement is the built site's animation-frame meter from start through collision. Samples include automation and screen capture. The Linux WebKit sessions used software rendering. The raw records include p99, dropped simulation time and every observed console and request entry, up to the harness's per-category bound. A long frame is an interval over 20 ms.
+| Profile | Frames | FPS | p95 ms | p99 ms | Long frames | Dropped ms |
+|---|---:|---:|---:|---:|---:|---:|
+| chromium-desktop | 250 | 60 | 16.8 | 16.8 | 0 | 0 |
+| chromium-portrait | 250 | 60 | 16.8 | 16.8 | 0 | 0 |
+| chromium-landscape | 250 | 60 | 16.7 | 16.8 | 0 | 0 |
 
-| Engine / input profile | Practice | Intervals | Mean ms | p95 ms | Long frames | Dropped ms |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Chromium 155 desktop keyboard | PASS | 185 | 23.69 | 50.1 | 23 | 203 |
-| Chromium 155 portrait touch | PASS | 156 | 28.42 | 100 | 34 | 255 |
-| Chromium 155 landscape touch | FAIL | 208 | 21.15 | 33.4 | 23 | 221 |
-| WebKit 26.6 desktop keyboard | PASS | 41 | 178.05 | 473 | 35 | 3434 |
-| WebKit 26.6 portrait touch | PASS | 93 | 47.43 | 114 | 71 | 309 |
-| WebKit 26.6 landscape touch | PASS | 40 | 173.23 | 427 | 35 | 2839 |
+## Rechecked findings
 
-The Chromium landscape `practice` result reached the end of the gameplay and PB assertions, then failed on two `ERR_ABORTED` requests for `run.ogg` during the exercise. An earlier portrait run reached the same point and also failed on the request cancellations. Successful range responses, a native `playing` event and the cue schedule were observed. The underlying cause of the range cancellations was not isolated. The WebKit capture utility injects a style to sync animations. The browser blocked it and logged two screenshot-phase CSP messages per profile. Those messages are included in the evidence. The ordinary exercise and intentional inline-script enforcement were checked separately.
+- **BR-01: fixed (medium) — Focused Enter preserves native Sound activation.** Focused Sound activates without starting practice; gameplay explicitly focuses Play, then leaves button focus before game keys. Evidence: `chromium-desktop/keyboard-accessibility`.
+- **BR-02: fixed (medium) — Terminal effect animates with frozen physics.** Capture begins before collision; effect atlas offsets advance while terminal simulation tick stays fixed. Evidence: `chromium-desktop/practice-terminal-animation`.
+- **BR-03: fixed (medium) — Game-over and world audio are wired.** Native playback/time advancement of menu, all three worlds, game-over and jackpot; 16 cues decoded/scheduled. Resume reuses world element. Browser evidence is not human listening. Evidence: `chromium-desktop/practice-game-over-music`, `chromium/six-media-packs`.
+- **BR-04: open (low) — Landscape music request cancellation churn.** run.ogg requests can be aborted during exercise rather than deliberate reload. No page exception or audio silence established; focused rapid cancel/re-enable recovered native playback. Transport diagnostic remains visible. Evidence: `chromium-landscape/practice`, `chromium/six-media-packs`.
+- **BR-05: open (critical) — Paid native inputs rejected before server transport.** An entry executes and the real mounted API starts a paid runtime. Trusted keyboard, mouse pad and portrait/landscape touch input produce zero input frames. web/js/app/ui.mjs:704 noteEvent queues trust reset between native capture/bubble callbacks, before controls consume it. Browser microtask ordering is recorded in metrics; practice remains frozen. Synthetic unit dispatch misses this boundary. Keep paid play closed; replace transient trust flag with trust bound to the actual event, then rerun real browser input and malicious-event tests. Evidence: `chromium-fixture/paid-fixture-gameplay`, `chromium-mounted/mounted-purchase-runtime-input`, `chromium-mounted/mounted-paid-touch-portrait`, `chromium-mounted/mounted-paid-touch-landscape`.
+- **BR-06: fixed (medium) — Leaderboard epoch request reaches real API unchanged.** Decimal-string epoch from the shipped client, HTTP 200. No body cast in test transport. Mounted SQLite indexer/projections return a finalized independently attested score. Evidence: `chromium-fixture/leaderboard-api-contract`, `chromium-mounted/mounted-api-projections`.
+- **BR-07: fixed (medium) — Projection staleness is visible.** Scripted stale envelope and real aged indexer/projection show freshness warnings rather than unlabelled current values. Evidence: `chromium-fixture/projection-staleness`, `chromium-mounted/mounted-projection-staleness`.
+- **BR-08: fixed (medium) — Disconnect clears inventory and late readiness cannot restore it.** Immediate Classic-only disconnected view, Royal cleared, paid controls disabled. A held deployment response released after disconnect cannot restore the old account. Evidence: `chromium-fixture/wallet-disconnect-inventory`, `chromium-fixture/wallet-cancellation-race`, `chromium-mounted/mounted-disconnect-inventory`.
+- **BR-09: fixed (medium) — Full configured swap UI is mounted.** Explicit test policy and scripted RPC exercise inputs, live quote, cap, slippage, deadline, refusal, stale block, failed simulation, bad receipt, successful capped receipt, account cancellation and ineligibility. Default page without a real published policy stays unavailable. No live swap/fork/eligibility approval is inferred. Evidence: `chromium-swap-fixture/full-configured-swap`, `chromium-fixture/configured-swap`.
+- **BR-10: open (high) — Public site is not published candidate.** Separate network probe of https://peperun.imd.site/, /SHA256SUMS and /web/js/main.mjs returns 404 No such site. Local HTTP security headers do not establish hosted headers. Evidence: `chromium-desktop/csp`.
+- **BR-11: open (medium) — Cross-engine and physical-device evidence incomplete.** Both installed engine launches were attempted; missing system runtime dependencies prevented execution. Chromium touchscreen emulation is not physical Safari/iOS or Android, and an injected provider is not a wallet extension. Evidence: `firefox-desktop/practice`, `webkit-desktop/practice`.
 
-## Open browser findings
+## Configured test boundaries
 
-| Check | Observation and action needed |
-| --- | --- |
-| `paid-fixture-gameplay` | **Paid release blocker.** A finalized fixture entry and `auth`/`start` succeeded. Space and ArrowDown started local practice while the paid widget read “running” and the fixture received zero input commands. Wire the active paid session to the input path and authoritative snapshots, then exercise input ACKs, Royal, disconnect/reconnect and terminal result through the same controls. [Paid client creation](../../../web/js/app/ui.mjs#L134) · [game controls and renderer](../../../web/js/main.mjs#L115) |
-| `leaderboard-api-contract` | **Configured integration failure.** The unmodified POST sent a JSON number for epoch. The mounted API returned 400 `INVALID_ARGUMENT` and the verified list showed “Unavailable right now.” Send the decimal string required by the projection schema. [Board caller](../../../web/js/app/ui.mjs#L150) · [epoch validation](../../../services/projections/validation.mjs#L3) |
-| `projection-staleness` | **Freshness disclosure failure.** A `stale`/`PROJECTION_BEHIND` envelope showed a pot and ranking without a freshness label. Preserve the status and expose freshness or suppress the stale figures. [Client response conversion](../../../web/js/app/projections.mjs#L17) |
-| `configured-swap` | **Configured-flow failure.** The built panel displayed “no published swap policy” on the connected fixture. The panel supplies `policy: null` itself and reads `ok` while the module returns `available`. The UI has no configuration path to the policy, quote or swap action. Connect the approved operator policy and eligibility and test the real actions before enabling swaps. [Swap panel](../../../web/js/app/ui.mjs#L175) · [module response](../../../web/js/swap/swap.mjs#L59) |
-| `wallet-disconnect-inventory` | **Stale ownership display.** The disconnect handler disabled paid entry but left the last finalized inventory and active-Royal copy visible at the state transition. An earlier run also retained “Equipped: Ninja.” Clear the wallet-dependent UI and practice skin when the wallet is cleared. [Wallet state and refresh](../../../web/js/app/ui.mjs#L42) |
-| `keyboard-accessibility` | **Keyboard activation failure.** Enter on the focused Sound control kept `aria-pressed=false` and started a run. Preserve native activation of focused interactive controls. [Global key handler](../../../web/js/controls.mjs#L74) |
-| `practice-terminal-animation` | **Animation failure.** The obstacle and runner animation fixture advanced. At live practice death the effect atlas remained on its first column while the terminal tick was frozen. Advance the presentation clock for the terminal effect independently of the engine tick. [Effect age calculation](../../../web/js/render.mjs#L427) |
-| `practice-game-over-music` | **Audio wiring failure.** Native playback reported the run track, then death and best cues were scheduled. The game-over track never emitted playback. Wire the existing terminal track through the normal event path and exercise the music cues and world track changes in the browser. [Practice audio wiring](../../../web/js/main.mjs#L50) · [track event helper](../../../web/js/audio.mjs#L167) |
+The main mounted scenario uses createApplication, actual admission and API validation, five SQLite databases, the chain indexer/projections, the compiled contracts in an EthereumJS EVM, independently running replay/score processes, witness evidence and settlement. Browser HTTP/WS requests use the same mounted application handlers through a secure virtual-origin Playwright transport. Configured fixture pages change only the API/deployment/policy metadata and matching connect-src allowlist; the default-build screenshots and manifest use the unmodified assembled output. Bodies are not recast or replaced. RPC block production/finality, signer/KMS/custody/eligibility/approval peers and wallet identities are test fixtures, with no production authority. The minimal FixtureIMD has no name/symbol getters; the wallet test adapter supplies only those two display metadata calls. Purchase calldata/storage/signatures execute in the real EVM. The clock is controlled and browser Date.now is aligned for SIWE. It is neither a live Ethereum fork nor TLS/network/operator validation.
 
-The browser probes corroborate selected renderer and admission-gating fixes in the [prior audit triage](../triage/ledger.md). The table above lists integration findings that remain open. The build still discloses that sending 25% of IMD to the sink removes those tokens from circulation while `totalSupply` remains unchanged. The current fixture cannot establish real-chain conservation, replay independence in production, settlement, eligibility or custody.
+A separate scripted chain/provider scenario equips all 20 permanent skins, checks prices 1/5/10, purchases a 5-IMD skin and 10-IMD Royal, account changes, expiry, disconnect and a delayed-readiness cancellation. The assembled EVM/SQLite scenario independently buys a skin/Royal/entry, verifies witness-backed score projections and Royal expiry retaining skin 7. Royal revival consumes exactly one life in the engine renderer fixture. Achievements remain visibly local/unverified/no-reward or verified paid as appropriate.
 
-## Publication and missing evidence
+The full swap scenario uses the real shipped policy loader, wallet session, form and swap client with recorded code and scripted live RPC responses/receipts. It tests the configured UI end to end; it does not establish real liquidity, execution price, eligibility or approvals. No published policy is shipped, so the default swap UI correctly remains unavailable.
 
-The public root, `/SHA256SUMS` and `/web/js/main.mjs` each returned HTTP 404. The root said “Nothing is published as peperun.imd.site.” Publication and source match therefore failed. A job completion record alone cannot establish hosted content. The script compares actual files to the local SHA-256 manifest when the root and manifest match. [Public site](https://peperun.imd.site/)
+All six packs (logo, characters, backgrounds, obstacles, SFX, music) decode in Chromium. Run/duck/jump poses and obstacle frames advance, 21 skin rows share collision bounds, Royal overlays preserve the equipped row, and both background transitions and reduced motion are checked. Native playback advances across all six music files and SFX schedules all 16 event cues; death precedes best with 120 ms gap. Audio/world boundary tests use the actual modules with controlled scene changes; no claim of human hearing or manual survival to 1000 m is made.
 
-| Item | Status | Inputs and remaining action |
-| --- | --- | --- |
-| `hosted-build` | FAIL | Domain/hosting operator with publisher authorization for the subdomain, release SHA-256 manifest, expected security headers and rights clearance for the distributed art, audio and branding. Repeat the byte comparison against the release build and exercise hosted free play. |
-| `physical-ios` | NOT TESTED | A physical iPhone and Safari tester. Record model, iOS and Safari versions. Open the hosted candidate in portrait, start with touch, jump, hold duck, slide off/cancel and verify release, collide, restart and reload PB. Rotate to landscape mid-run, check canvas and controls against safe areas, background the app and confirm pause, then return and resume. Exercise VoiceOver headings, controls, status and focus. Capture a manually played run across 400 m and 1,000 m; the current evidence at those distances comes from controlled renderer snapshots. |
-| `physical-android` | NOT TESTED | A physical Android phone and Chrome tester. Record model, Android and Chrome versions. Repeat portrait gameplay, hold/release/cancel, collision, restart, PB reload, mid-run rotation and background/resume. Check the transitions in a long manual run. Check TalkBack headings, controls, status and focus. |
-| `listening` | NOT TESTED | Listener with speakers/headphones on desktop, iPhone and Android. Verify silence before opt-in, music and mute, jump and landing cues, death followed by best, game-over music, loops and transitions, and app or audio interruptions. Listen for the Royal revive on the approved rehearsal build. |
-| `production-wallet-paid` | NOT TESTED | Real supported wallet providers and operator evidence for signed Sepolia rehearsal/Mainnet descriptors, distinct admission/score/replay/witness and settlement roles, RPC quorum, funded keeper and policy-approved swap route, live API/WebSocket and encrypted storage, eligibility provider and signed security/infrastructure/rights/legal/terms approvals. See the [operations readiness record](../../operations/readiness.json). |
+## Every check
+
+| Context / case | Status |
+|---|---|
+| chromium-desktop/practice-terminal-animation | PASS |
+| chromium-desktop/practice-game-over-music | PASS |
+| chromium-desktop/practice | PASS |
+| chromium-desktop/keyboard-accessibility | PASS |
+| chromium-desktop/csp | PASS |
+| chromium-portrait/practice | PASS |
+| chromium-portrait/touch-cancellation | PASS |
+| chromium-landscape/practice | FAIL |
+| chromium-landscape/touch-cancellation | PASS |
+| chromium/renderer-fixtures | PASS |
+| chromium/royal-revive-audio | PASS |
+| chromium/six-media-packs | PASS |
+| chromium-fixture/configured-projections | PASS |
+| chromium-fixture/wallet-reject-switch-gate | PASS |
+| chromium-fixture/configured-shop-royal | PASS |
+| chromium-fixture/swap-client-policy | PASS |
+| chromium-fixture/configured-swap | PASS |
+| chromium-fixture/paid-fixture-start | PASS |
+| chromium-fixture/paid-fixture-gameplay | FAIL |
+| chromium-fixture/wallet-account-change | PASS |
+| chromium-fixture/configured-shop-purchases | PASS |
+| chromium-fixture/wallet-disconnect-inventory | PASS |
+| chromium-fixture/wallet-cancellation-race | PASS |
+| chromium-fixture/configured-transport | PASS |
+| chromium-fixture/projection-staleness | PASS |
+| chromium-fixture/leaderboard-api-contract | PASS |
+| chromium-swap-fixture/full-configured-swap | PASS |
+| chromium-mounted/mounted-api-projections | PASS |
+| chromium-mounted/mounted-purchase-runtime-input | FAIL |
+| chromium-mounted/mounted-paid-touch-portrait | FAIL |
+| chromium-mounted/mounted-paid-touch-landscape | FAIL |
+| chromium-mounted/mounted-disconnect-inventory | PASS |
+| chromium-mounted/mounted-projection-staleness | PASS |
+| chromium-mounted/mounted-royal-expiry | PASS |
+| chromium-mounted/mounted-application-lifecycle | PASS |
+| firefox-desktop/practice | NOT TESTED |
+| firefox-portrait/practice | NOT TESTED |
+| firefox-landscape/practice | NOT TESTED |
+| webkit-desktop/practice | NOT TESTED |
+| webkit-portrait/practice | NOT TESTED |
+| webkit-landscape/practice | NOT TESTED |
+
+Every measurement, error, HTTP/WS operation, trusted input and media event is retained in report.json. The paid native event ordering is capture → microtask → bubble, with trusted=true at capture and bubble but zero outgoing input frames; the trust guard resets before the paid control handler. Never treat a successful purchase/start as successful paid gameplay.
+
+## Public publication and absent evidence
+
+The separate 2026-11-28T19:14:47.321Z probe returned **FAIL**. /: HTTP 404, byte match false; /SHA256SUMS: HTTP 404, byte match false; /web/js/main.mjs: HTTP 404, byte match false. Local static serving is not publication evidence.
+
+- **physical-ios: NOT TESTED.** An iPhone running Safari and a tester. Repeat touch jump/hold duck/cancel, pause on app switch, PB reload, portrait/landscape rotation, safe-area and audio-interruption checks on the published candidate. Record device, OS and Safari version.
+- **physical-android: NOT TESTED.** An Android phone running Chrome and a tester. Repeat touch jump/hold duck/cancel, pause on app switch, PB reload, portrait/landscape rotation and audio checks on the published candidate. Record device, OS and Chrome version.
+- **listening: NOT TESTED.** A listener with speakers/headphones on desktop and both phones. Verify opt-in, mute, music and cue audibility, landing, impact followed by best, Royal revive, volume balance and discontinuities at loop points and app interruptions.
+- **hosted-build: FAIL.** A domain/hosting operator, published candidate URL with the expected CSP, and a release manifest identifying the exact deployed build. Re-run byte comparison and smoke tests after publication.
+- **production-wallet-paid: NOT TESTED.** Real supported wallets and Sepolia rehearsal evidence, signed deployment descriptors, independent signer and witness operators, finalized RPC quorum, approved funded settlement and swap routing, live API and storage, eligibility, security, infrastructure and media/IP/legal approvals. See docs/operations/readiness.json.
+
+Explicitly untested: Physical iOS Safari; Physical Android Chrome; Human listening, volume mix, acoustic loop quality and real interruption behavior; Real MetaMask and Rabby extension flows; Live Sepolia purchases/score/weekly settlement; Ethereum mainnet-fork purchases or swaps in this browser run; Production operators, TLS ingress, credentials, storage, latency, load, sanctions/age/location/terms decisions; Long manual survival to world boundaries (renderer/audio fixtures cover the boundaries); Production full weekly lifecycle and wall-clock rollover (controlled-clock local EVM/SQLite fixture only); Complete successful paid gameplay (native inputs fail before transport).
+
+Missing release inputs: Domain/hosting operator and an exact published manifest; Real supported wallet extensions and testers with iOS/Android devices and speakers/headphones; Sepolia deployment/token/RPC and funded rehearsal wallets; Independently operated admission/score/replay/witness/custody signers, encrypted storage, finality quorum, durable API/database/runtime and settlement operators; Valid published swap policy and eligibility service plus mainnet-fork evidence; Legal eligibility, media/IP rights and release approvals; values remain unset in shipped deployment descriptor.
+
+The 50/25/25 split and developer address remain unchanged. The authorized 25% sink transfer removes circulating tokens to 0x000000000000000000000000000000000000dEaD; **totalSupply remains unchanged**. Sunday 20:00 UTC close, existing score cutoffs/ties/rollover, permanent skins and Royal weekly expiration were preserved by reviewing the existing implementation; this audit adds no administration power.
 
 ## Reproduction
 
-Run the project’s existing build and supporting component checks from the repository root.
-
-```sh
-node tools/build-site.mjs
-node web/tests/render/check.mjs
-node web/tests/app/check.mjs
-node services/projections/check.mjs
-```
-
-The build, 10 renderer groups, 13 app groups (including 22 practice tests) and 19 projection tests exited 0. The fixture and actual browser run use the same `dist/SHA256SUMS`. Use a Playwright-compatible host with browser system dependencies, including WebKit graphics and GStreamer media plugins. Install tooling and browsers in scratch, or pass the entry point of an existing matching Playwright Core installation.
-
-```sh
-npm install --prefix test/scratch/browser-tooling --no-save playwright-core@1.64.0-alpha-1790635538000
-export PLAYWRIGHT_BROWSERS_PATH="$PWD/test/scratch/browser-engines"
-node test/scratch/browser-tooling/node_modules/playwright-core/cli.js install chromium firefox webkit
-node test/browser-review/run.mjs --driver test/scratch/browser-tooling/node_modules/playwright-core/index.mjs
-node docs/audit/browser/check.mjs
-```
-
-Use repeated `--browser ENGINE` or `--browser ENGINE=/path/to/executable` to run selected engines in matching environments. Use `--output` for separate scratch directories and `node test/browser-review/merge.mjs OUTPUT INPUT INPUT [INPUT...]` to combine compatible reports and verify their screenshot hashes. The runner writes report JSON and bounded PNGs before returning a nonzero exit for failures or incomplete tests. The structure check validates the checked-in report and evidence, and prints the recorded failures and omissions with release approval false.
-
-The review files live under `docs/audit/browser/` and `test/browser-review/`. `check.mjs` validates the report schema, status consistency, scope coverage, and PNG sizes and hashes. The runner uses `gameplay.mjs` for browser inputs and diagnostics, `render-fixtures.mjs` for native renderer and Royal fixtures, `configured.mjs` for the controlled wallet/API transport, and `publication.mjs` for the public comparison. The optional merger verifies input evidence and keeps any nonzero probe outcome.
+Install Playwright into test/scratch and download engines with TMPDIR and PLAYWRIGHT_BROWSERS_PATH pointed at scratch. Run the commands recorded in report.json. The browser probe intentionally exits 1 for failures/unavailable evidence. Run `node docs/audit/browser/check.mjs` to check integrity, and `node test/browser-review/checker-negative.mjs` to verify source/manifest/missing-case/screenshot/archive/approval mutations are rejected. A new production source change requires rebuilding and rerunning; merely rewriting hashes cannot provide new browser evidence.

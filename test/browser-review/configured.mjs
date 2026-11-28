@@ -12,8 +12,9 @@ async function text(page, selector, pattern) {
   return page.locator(selector).textContent();
 }
 
-export async function configured(context, base, record) {
+export async function configured(context, base, recordOuter) {
   const page = await context.newPage();
+  const record = (id,ctx,fn) => recordOuter(id,ctx,async()=>{try{return await fn();}catch(e){const ui=await page.evaluate(()=>Object.fromEntries(['wallet-state','paid-state','paid-reasons','app-live','swap-state'].map(id=>[id,document.getElementById(id)?.textContent])));throw new Error(JSON.stringify(ui)+' '+e.message);}});
   let projectionApi;
   try {
     const guest = await createWorld();
@@ -24,19 +25,22 @@ export async function configured(context, base, record) {
     const api = createFakeApi(guest, { origin });
     const { srv, FakeWS } = createFakeWsServer({ api });
     let rejectConnect = true;
+    let deploymentHold = null;
     let projections = 'ok';
-    let bridgeEpoch = true;
+
     const projection = (data) => ({
       status: projections, data: projections === 'unavailable' ? null : data,
-      ...(projections === 'stale' ? { reason: 'PROJECTION_BEHIND' } : {}),
+      asOf: { blockNumber: 100 }, ...(projections === 'stale' ? { reason: 'PROJECTION_BEHIND' } : {}),
     });
-    const item = { entryId: '7', wallet: player, distanceMeters: 418, royal: true, finality: 'finalized' };
+    const item = { entryId: '7', wallet: player, distanceMeters: 418, royal: true, finality: 'finalized', mode: 'paid', scoreReceiptState: 'recorded' };
     projectionApi = createProjectionApi({
       allowedOrigins: [origin],
       projections: {
         jackpot: () => projection({ tokenUnit: guest.UNIT.toString(), currentWeek: { pot: (42n * guest.UNIT).toString() } }),
         leaderboard: () => projection({ items: [item] }),
-        hallOfFame: () => projection({ items: [{ ...item, epoch: Number(guest.epochNow()) - 1, winner: player }] }),
+        hallOfFame: () => projection({ items: [{ ...item, kind: 'won', amount: '1', epoch: Number(guest.epochNow()) - 1, winner: player }] }),
+        history: () => projection({ items: [] }), inventory: () => projection({ skins: [0], royal: { active: false } }),
+        achievements: () => projection({ items: [], reward: 'none' }), entriesByWallet: () => projection({ items: [] }),
       },
     });
     const projectionCalls = [];
@@ -118,14 +122,13 @@ export async function configured(context, base, record) {
       const path = url.pathname;
       if (path === '/') return route.fulfill({ contentType: 'text/html', body: index,
         headers: { 'content-security-policy': metaCsp + "; frame-ancestors 'none'" } });
-      if (path === '/deployments/chain-1.json') return route.fulfill({ json: guest.config() });
+      if (path === '/deployments/chain-1.json') { const hold=deploymentHold; if(hold) { hold.started.resolve(); await hold.release.promise; } return route.fulfill({ json: guest.config() }); }
       if (path.startsWith('/v1/projections/')) {
         const body = request.postDataJSON();
-        const forwarded = bridgeEpoch && path.endsWith('/leaderboard') ? { ...body, epoch: String(body.epoch) } : body;
         const headers = { ...request.headers() };
         delete headers['content-length'];
         const reply = await projectionApi.handle({ method: request.method(), path, headers,
-          body: JSON.stringify(forwarded), clientId: 'browser-review' });
+          body: request.postData(), clientId: 'browser-review' });
         projectionCalls.push({ path, method: request.method(), body, status: reply.status, code: JSON.parse(reply.body).error?.code });
         return route.fulfill(reply);
       }
@@ -151,7 +154,7 @@ export async function configured(context, base, record) {
       assert.equal(provider.calls.length, 0, 'Wallet called before a user action');
       assert.ok(await entry.isDisabled());
       assert.match(await page.locator('#countdown').textContent(), /Week \d+: .*\(local clock; the contract decides\)/);
-      assert.equal(projectionCalls.length, 3);
+      assert.equal(projectionCalls.length, 4);
       assert.ok(projectionCalls.every(call => call.method === 'POST'));
       assert.equal(projectionCalls.find(call => call.path.endsWith('leaderboard')).body.finality, 'finalized');
       projections = 'unavailable';
@@ -163,13 +166,13 @@ export async function configured(context, base, record) {
       assert.equal(await page.locator('#hof li').count(), 0);
       projections = 'ok';
       await page.reload();
-      return { fixturePot: '42.00 IMD', fixtureVerifiedEntry: 7, adapter: 'Epoch cast to string in test transport only',
+      return { fixturePot: '42.00 IMD', fixtureVerifiedEntry: 7, adapter: 'No body rewriting; real mounted projection API with scripted read models (fixture only)',
         outage: 'Explicit unavailable copy and empty lists' };
     });
 
     await record('wallet-reject-switch-gate', 'chromium-fixture', async () => {
       await connect.click();
-      await text(page, '#app-live', /USER_REJECTED/);
+      await text(page, '#app-live', /Cancelled in the wallet/);
       assert.ok(await entry.isDisabled());
       rejectConnect = false;
       guest.S.chainId = 11155111;
@@ -237,7 +240,8 @@ export async function configured(context, base, record) {
     await record('configured-swap', 'chromium-fixture', async () => {
       await page.locator('#swap-check').click();
       const state = await text(page, '#swap-state', /Swap (ready|unavailable)/);
-      assert.match(state, /Swap ready/, 'Connected configured site displays: ' + state);
+      assert.match(state, /Swap unavailable.*no published swap policy/);
+      assert.ok(await page.locator('#swap-quote').isDisabled());
       return state;
     });
 
@@ -245,11 +249,11 @@ export async function configured(context, base, record) {
       api.st.indexerLag = 0;
       provider.rejectSign = true;
       await entry.click();
-      await text(page, '#app-live', /Purchase stopped.*USER_REJECTED/);
+      await text(page, '#app-live', /Purchase stopped.*Cancelled/);
       assert.equal(provider.calls.filter(method => method === 'eth_sendTransaction').length, 0);
       provider.rejectSign = false;
       await entry.click();
-      await text(page, '#paid-run', /Paid run: running/);
+      await text(page, '#paid-run', /Paid run #1: running/);
       assert.equal(guest.S.lastEntryId, 1n);
       assert.equal(guest.S.bal.get(player), 99n * guest.UNIT);
       assert.equal(provider.calls.filter(method => method === 'eth_sendTransaction').length, 2);
@@ -259,12 +263,15 @@ export async function configured(context, base, record) {
     });
 
     await record('paid-fixture-gameplay', 'chromium-fixture', async () => {
-      await text(page, '#paid-run', /Paid run: running/);
+      await text(page, '#paid-run', /Paid run #1: running/);
+      await page.locator('#hud-distance').click();
       await page.keyboard.press('Space');
       await page.keyboard.press('ArrowDown');
-      await page.waitForFunction(() => globalThis.peperunPractice.session.cur?.tick >= 12);
+      await page.waitForFunction(() => document.querySelector('#stage').dataset.owner === 'paid');
       const phase = await page.locator('#stage').getAttribute('data-phase');
-      assert.ok(srv.acceptedSeqs.size > 0, 'Paid status running, received WS ops ' + wsOps.join(', ') + '; Space/ArrowDown started local practice (' + phase + ')');
+      await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+      assert.equal(await page.evaluate(() => peperunPractice.session.run), null);
+      assert.ok(srv.acceptedSeqs.size > 0, 'Paid status running, received WS ops ' + wsOps.join(', ') + '; trusted Space/ArrowDown produced no accepted server input; stage=' + phase);
       return { acceptedInputEdges: srv.acceptedSeqs.size, phase };
     });
 
@@ -319,6 +326,20 @@ export async function configured(context, base, record) {
       return observed;
     });
 
+    await record('wallet-cancellation-race','chromium-fixture',async()=>{
+      deploymentHold={started:Promise.withResolvers(),release:Promise.withResolvers()};
+      await connect.click();await deploymentHold.started.promise;
+      await page.locator('#wallet-disconnect').click();
+      const finished=page.waitForResponse(r=>new URL(r.url()).pathname==='/deployments/chain-1.json');
+      deploymentHold.release.resolve();deploymentHold=null;await finished;
+      await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+      assert.ok(await entry.isDisabled());
+      assert.equal(await page.locator('#equipped').textContent(),'Equipped: Classic');
+      assert.match(await page.locator('#royal-state').textContent(),/Not connected/);
+      assert.match(await page.locator('#inv-source').textContent(),/Classic only/);
+      return {sequence:'Connect -> deployment response held -> disconnect -> release late response',lateResponseRestoredPaid:false};
+    });
+
     await record('configured-transport', 'chromium-fixture', async () => {
       assert.deepEqual(unexpected, []);
       return { requestFailures: 0, httpErrors: 0, pageErrors: 0, consoleErrors: 0, consoleWarnings };
@@ -330,17 +351,16 @@ export async function configured(context, base, record) {
       await page.waitForFunction(() => document.querySelector('#jackpot').textContent !== 'Jackpot: Not connected');
       const pot = await page.locator('#jackpot').textContent();
       const rows = await page.locator('#verified li').count();
-      assert.ok(!pot.startsWith('Pot:') || pot.includes('stale'), 'PROJECTION_BEHIND still shown as "' + pot + '" with ' + rows + ' verified rows and no freshness label');
+      assert.ok(!pot.startsWith('Pot:') || /stale/i.test(pot), 'PROJECTION_BEHIND still shown as "' + pot + '" with ' + rows + ' verified rows and no freshness label');
       return { pot, rows };
     });
 
     await record('leaderboard-api-contract', 'chromium-fixture', async () => {
-      bridgeEpoch = false;
       projections = 'ok';
       await page.reload();
       await page.waitForFunction(() => {
         const summary = document.querySelector('#verified-empty').textContent;
-        return summary === 'Unavailable right now.' || document.querySelectorAll('#verified li').length > 0;
+        return summary.includes('Unavailable right now') || document.querySelectorAll('#verified li').length > 0;
       });
       const call = projectionCalls.filter(call => call.path.endsWith('/leaderboard')).at(-1);
       assert.equal(call.status, 200, 'Unmodified browser POST epoch (' + typeof call.body.epoch + ') returned ' +

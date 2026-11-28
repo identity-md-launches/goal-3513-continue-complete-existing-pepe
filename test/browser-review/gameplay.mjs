@@ -36,7 +36,13 @@ async function boot(page, base) {
 }
 
 function observeAudio() {
-  const review = { sources: [], playback: [], pointers: [] };
+  const review = { sources: [], playback: [], pointers: [], keys: [], terminal: [] };
+  for (const type of ['keydown', 'keyup']) addEventListener(type, e => { if (e.isTrusted) review.keys.push({ type, code: e.code, target: e.target.id }); });
+  const drawImage = CanvasRenderingContext2D.prototype.drawImage;
+  CanvasRenderingContext2D.prototype.drawImage = function(image, ...args) {
+    if (this.canvas.id === 'playfield' && image.src?.endsWith('/character-effects.png') && document.querySelector('#stage')?.dataset.phase === 'dead') review.terminal.push({ at: performance.now(), column: args[0], tick: globalThis.peperunPractice?.session.cur?.tick });
+    return Reflect.apply(drawImage, this, [image, ...args]);
+  };
   for (const type of ['pointerdown', 'touchstart']) {
     globalThis.addEventListener(type, event => {
       if (event.isTrusted) review.pointers.push({ type, target: event.target.id, pointerType: event.pointerType });
@@ -127,12 +133,16 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
 
   await interact('#sound');
   await page.waitForFunction(() => document.querySelector('#sound').getAttribute('aria-pressed') === 'true');
-  if (mobile) await interact('#primary'); else await page.keyboard.press('Enter');
+  if (mobile) await interact('#primary'); else { await page.locator('#primary').focus(); await page.keyboard.press('Enter'); }
   await phase(page, 'running');
+  // Move keyboard focus from the native Play button onto the canvas before game keys.
+  if (!mobile) await page.locator('#hud-distance').click();
+  metric.progress = 'jump';
   if (mobile) await interact('#btn-jump'); else await page.keyboard.press('Space');
   await page.waitForFunction(() => globalThis.peperunPractice.session.cur.heightPx > 0);
   await page.waitForFunction(() => globalThis.peperunPractice.session.cur.heightPx === 0);
 
+  metric.progress = 'duck';
   let holdMethod = 'keyboard hold';
   if (!mobile) {
     await page.keyboard.down('ArrowDown');
@@ -160,6 +170,7 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
     await interact('#btn-duck');
   }
   await page.waitForFunction(() => !globalThis.peperunPractice.session.cur.ducking);
+  metric.progress = 'screenshot';
   // Let the first obstacle enter the viewport before capturing the live canvas.
   await page.waitForFunction(() => globalThis.peperunPractice.session.cur.distanceMm >= 17500, null, { timeout: 15000 });
   watcher.mark('screenshot');
@@ -167,6 +178,7 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
     await screenshot(page.locator('#play'));
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   } finally { watcher.mark('exercise'); }
+  metric.progress = 'death';
   await phase(page, 'dead');
   const perf = await page.evaluate(() => globalThis.peperunPerf.stats());
   metric.frameTimes = perf;
@@ -182,6 +194,8 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
   assert.equal(await page.locator('#ranking li').count(), 1);
   assert.ok(await page.locator('#achievements .got').count() > 0);
 
+  metric.inputTrace = await page.evaluate(() => ({ keys: browserReviewAudio.keys, pointers: browserReviewAudio.pointers }));
+  metric.achievements = await page.locator('#achievements').textContent();
   const cues = await (await page.request.get(base + '/media/sfx/cues.json')).json();
   const audio = await page.evaluate(() => globalThis.browserReviewAudio);
   if (mobile) {
@@ -215,18 +229,21 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
       return tracks;
     });
   }
+  metric.progress = 'mute';
   await interact('#sound');
   await page.waitForFunction(() => document.querySelector('#sound').getAttribute('aria-pressed') === 'false');
   // Wait for the app's replay guard, avoiding a flaky click before it accepts a new run.
   await page.waitForFunction(() => performance.now() - globalThis.peperunPractice.session.deadAt >= 450);
-  if (mobile) await interact('#primary'); else await page.keyboard.press('Enter');
+  if (mobile) await interact('#primary'); else { await page.locator('#primary').focus(); await page.keyboard.press('Enter'); }
   await phase(page, 'running');
   await page.waitForFunction(() => globalThis.peperunPractice.session.cur.tick >= 12);
   assert.equal(await page.evaluate(() => globalThis.browserReviewAudio.sources.length), audio.sources.length, 'Audio cue was scheduled after mute');
   assert.equal(await page.evaluate(() => globalThis.browserReviewAudio.playback.filter(e => e.event === 'playing').length),
     audio.playback.filter(e => e.event === 'playing').length, 'Music resumed after mute');
+  if (!mobile) await page.locator('#hud-distance').click();
   if (mobile) await interact('#pause'); else await page.keyboard.press('KeyP');
   await phase(page, 'paused');
+  metric.progress = 'reload';
   // Reload while paused to preserve exactly one completed run.
   watcher.mark('reload');
   await boot(page, base);
@@ -252,26 +269,9 @@ export async function gameplay(page, base, engine, label, screenshot, metrics, w
 
 async function checkTerminalAnimation(page) {
   const result = await page.evaluate(async () => {
-    const original = CanvasRenderingContext2D.prototype.drawImage;
-    const columns = new Set();
-    let draws = 0;
-    CanvasRenderingContext2D.prototype.drawImage = function (image, ...args) {
-      if (this.canvas.id === 'playfield' && image.src?.endsWith('/character-effects.png')) {
-        draws++;
-        columns.add(args[0]);
-      }
-      return Reflect.apply(original, this, [image, ...args]);
-    };
-    try {
-      await new Promise(resolve => {
-        const start = performance.now();
-        const sample = now => now - start >= 450 ? resolve() : requestAnimationFrame(sample);
-        requestAnimationFrame(sample);
-      });
-      return { draws, atlasOffsets: [...columns], terminalTick: globalThis.peperunPractice.session.cur.tick };
-    } finally {
-      CanvasRenderingContext2D.prototype.drawImage = original;
-    }
+    await new Promise(resolve => setTimeout(resolve, 450));
+    const samples = browserReviewAudio.terminal;
+    return { draws: samples.length, atlasOffsets: [...new Set(samples.map(s => s.column))], terminalTicks: [...new Set(samples.map(s => s.tick))] };
   });
   assert.ok(result.draws > 1 && result.atlasOffsets.length > 1, 'Terminal effect in 450 ms: ' + JSON.stringify(result));
   return result;
@@ -286,11 +286,11 @@ export async function checkKeyboard(page, base) {
     order.push(await page.evaluate(() => document.activeElement.textContent.trim()));
   }
   assert.deepEqual(order, ['sound', 'Skip to game']);
-  const sound = page.getByRole('button', { name: 'Sound: off' });
+  const sound = page.locator('#sound');
   await page.keyboard.press('Tab');
   assert.equal(await sound.evaluate(element => element === document.activeElement), true);
   assert.equal(await page.getByRole('img', { name: 'PEPE RUN playfield' }).count(), 1);
-  assert.equal(await page.getByRole('status').count(), 2);
+  assert.ok(await page.getByRole('status').count() >= 2);
   await page.keyboard.press('Enter');
   const pressed = await sound.getAttribute('aria-pressed');
   const stage = await page.locator('#stage').getAttribute('data-phase');

@@ -9,6 +9,9 @@ import { parseArgs } from 'node:util';
 import { createStaticHandler } from '../../tools/static-server.mjs';
 import { gameplay, checkKeyboard, checkCsp, watch } from './gameplay.mjs';
 import { renderFixtures, reviveAudio } from './render-fixtures.mjs';
+import { mediaPlayback, touchCancellation } from './media.mjs';
+import { swapUi } from './swap-ui.mjs';
+import { mounted } from './mounted.mjs';
 import { configured } from './configured.mjs';
 import { checkPublication } from './publication.mjs';
 
@@ -35,7 +38,7 @@ const record = async (id, context, run) => {
     console.log('PASS', context, id);
     return true;
   } catch (error) {
-    const observed = (error.message || String(error)).replaceAll(base, '<local>').slice(0, 650);
+    const observed = (error.stack || error.message || String(error)).replaceAll(base, '<local>').replaceAll(process.cwd() + '/', '').slice(0, 650);
     checks.push({ id, context, status: 'FAIL', observed });
     console.log('FAIL', context, id, observed);
     return false;
@@ -75,11 +78,12 @@ try {
       await preflight(browser);
     } catch (error) {
       if (error.name === 'TypeError') throw error;
-      const reason = error.message.includes('missing libraries') ? 'Playwright reported missing system libraries.'
+      const reason = /missing (libraries|dependencies)|Host system is missing/i.test(error.message) ? 'Playwright reported missing system libraries.'
         : browser ? 'Browser launched but could not open the local page.' : 'Browser executable unavailable or failed to launch.';
       await browser?.close().catch(() => {});
-      engines.push({ name, status: 'NOT TESTED', reason, driverVersion });
-      console.log('NOT TESTED', name, error.message.split('\n')[0]);
+      engines.push({ name, status: 'NOT TESTED', reason, driverVersion, launchAttempted:true, launchDetail:error.message.replaceAll(process.cwd()+'/', '').split('\n').filter(l=>/lib[A-Za-z0-9_-]+\.so|missing dependencies|missing libraries|Host system|cannot open shared|not found/i.test(l)).slice(0,15).join('\n').slice(0,1200) });
+      console.log('NOT TESTED', name, reason);
+      for(const label of ['desktop','portrait','landscape']) skip('practice',name+'-'+label,reason);
       continue;
     }
     engines.push({ name, status: 'PASS', version: browser.version(), driverVersion });
@@ -98,6 +102,7 @@ try {
           const log = watch(page, base);
           try { await record('practice', id, () => gameplay(page, base, name, label, screenshot(id + '.png'), metrics, log, record)); }
           finally { log.stop(); }
+          if (label !== 'desktop') await record('touch-cancellation', id, () => touchCancellation(page, base, name));
           if (label === 'desktop') {
             for (const test of ['practice-terminal-animation', 'practice-game-over-music']) {
               if (!checks.some(c => c.id === test && c.context === id)) skip(test, id, 'Practice did not reach the terminal audio and animation checks.');
@@ -113,7 +118,12 @@ try {
         const rendered = await record('renderer-fixtures', name, () => renderFixtures(page, base, screenshot(name + '-renderer.png')));
         if (rendered) await record('royal-revive-audio', name, () => reviveAudio(page));
         else skip('royal-revive-audio', name, 'Renderer fixture did not establish a Royal collision snapshot.');
-        if (name === 'chromium') await configured(context, base, record);
+        await record('six-media-packs', name, () => mediaPlayback(page, base));
+        if (name === 'chromium') {
+          await configured(context, base, record);
+          await swapUi(context, base, record, screenshot('chromium-swap.png'));
+          await record('mounted-application-lifecycle', 'chromium-mounted', async () => { const mountedContext=await browser.newContext({viewport:{width:1366,height:768},hasTouch:true,isMobile:true,deviceScaleFactor:2}); try { await mounted(mountedContext, base, record, screenshot('chromium-mounted.png'), metrics); } finally { await mountedContext.close(); } return { implementation: 'createApplication + SQLite + local EVM + separate signer/witness processes', synthetic: ['RPC block production/finality', 'operator approvals', 'generated signers', 'wallet provider', 'clock'], productionApproval: false }; });
+        }
       } finally { await context.close(); }
     } finally { await browser.close(); }
   }
