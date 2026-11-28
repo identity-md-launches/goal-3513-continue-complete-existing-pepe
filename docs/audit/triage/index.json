@@ -1,0 +1,6 @@
+{
+  "schema": "pepe-run.audit-triage.v1",
+  "releaseBlockingResiduals": ["production identities", "hosting/domain control", "RPC quorum", "custody", "eligibility", "security/infrastructure/legal/IP approvals", "Sepolia and fork evidence", "browser device evidence"],
+  "ledgers": { "contracts": "ledger.md", "backend": "ledger.md", "gameWeb": "ledger.md" },
+  "status": "open"
+}

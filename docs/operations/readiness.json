@@ -1,0 +1,32 @@
+{
+  "schema": "pepe-run.release-readiness.v1",
+  "generated": "2026-11-28",
+  "policy": "Every absent or expired evidence value is null and unapproved; this file cannot enable paid play by itself.",
+  "paidRelease": { "status": "blocked", "enabled": false, "reason": "No authenticated production evidence has been supplied." },
+  "chain": { "network": "Ethereum Mainnet", "chainId": 1, "sepoliaRequired": true, "deployment": null, "deploymentEvidence": null },
+  "roles": {
+    "hostDomainController": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "apiHostOperator": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "rpcProviderA": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "rpcProviderB": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "admissionSigner": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "scoreSigner": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "replayVerifier": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "witnessOperator": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "settlementSigner": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "custodyProvider": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "eligibilityProvider": { "operator": null, "address": null, "evidence": null, "approved": false },
+    "marketOperator": { "operator": null, "address": null, "evidence": null, "approved": false }
+  },
+  "approvals": {
+    "securityAudit": { "status": "unapproved", "reference": null, "sha256": null, "expiresAt": null },
+    "infrastructure": { "status": "unapproved", "reference": null, "sha256": null, "expiresAt": null },
+    "legalEligibility": { "status": "unapproved", "reference": null, "sha256": null, "expiresAt": null },
+    "ipRights": { "status": "unapproved", "reference": null, "sha256": null, "expiresAt": null },
+    "termsPrivacy": { "status": "unapproved", "termsSha256": null, "privacySha256": null, "reference": null },
+    "sepoliaRehearsal": { "status": "unverified", "reference": null, "sha256": null }
+  },
+  "eligibilityPolicy": { "age": null, "locations": null, "sanctions": null, "provider": null, "version": null },
+  "hosting": { "domain": "peperun.imd.site", "dnsEvidence": null, "tlsEvidence": null, "publishedManifest": null },
+  "retention": { "evidenceDays": 2555, "backupDays": 90, "legalHold": true, "location": null }
+}

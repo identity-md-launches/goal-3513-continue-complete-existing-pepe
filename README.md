@@ -27,6 +27,12 @@ mainnet.
 | `web/` | Free-practice HTML, CSS, browser modules and tests |
 | `media/` | Characters, backgrounds, obstacles, logo, music and sound effects, plus source/check tools |
 | `docs/` | Existing contract, protocol and verification documentation |
+
+Operational handoff, machine-readable release readiness, restore/incident
+runbook, reuse ledger and integrated audit triage are in
+[`docs/operations/`](docs/operations/) and [`docs/audit/triage/`](docs/audit/triage/).
+Paid play is fail-closed until those ledgers contain independently verified
+real evidence; null or unapproved entries never enable it.
 | `tools/` | Stable npm entry points and shared tooling |
 | `dist/` | Generated static site and SHA-256 manifest; ignored by Git |
 | `test/scratch/` | Temporary checks, databases and build staging; ignored by Git |
