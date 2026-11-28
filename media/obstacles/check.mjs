@@ -3,11 +3,9 @@
 // Node standard library only. Decodes every PNG itself (independent of the generator's encoder), checks
 // every frame of every kind and world against the landed engine geometry (game/engine.mjs), the legacy v1
 // sheet against the imported art, regeneration, preview, provenance and size budget. Exits 1 on any failure.
-import { readFileSync, readdirSync, statSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
-import { spawnSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -194,19 +192,17 @@ async function main() {
   ok(mut((p) => { p[(60 * r0.w + 30) * 4 + 3] = 0; }), 'see-through hole rejected');
 
   section('regeneration (generator output == committed files)');
-  const tmp = mkdtempSync(join(tmpdir(), 'obstacles-regen-'));
-  try {
-    const run = spawnSync(process.execPath, [join(DIR, 'generate.mjs'), '--out', tmp], { encoding: 'utf8' });
-    ok(run.status === 0, 'generate.mjs exited ' + run.status + ' ' + (run.stderr || ''));
-    if (run.status === 0) {
-      ok(readFileSync(join(tmp, 'obstacles.json')).equals(readFileSync(join(DIR, 'obstacles.json'))), 'obstacles.json regenerates byte for byte');
-      for (const f of ['obstacles-atlas.png', 'obstacles-preview.png']) {
-        const a = decodePng(readFileSync(join(tmp, f))), b = decodePng(readFileSync(join(DIR, f)));
-        ok(a.w === b.w && a.h === b.h && a.rgba.equals(b.rgba), `${f} regenerates pixel for pixel`);
-        if (!readFileSync(join(tmp, f)).equals(readFileSync(join(DIR, f)))) console.log(`note: ${f} compressed bytes differ (zlib build), pixels compared instead`);
-      }
+  // In-process: buildAll() returns the generator's exact output buffers; nothing is written anywhere.
+  let built = null;
+  try { built = gen.buildAll(); } catch (e) { ok(false, 'generate.mjs buildAll() threw ' + (e && e.message)); }
+  if (built) {
+    ok(built['obstacles.json'].equals(readFileSync(join(DIR, 'obstacles.json'))), 'obstacles.json regenerates byte for byte');
+    for (const f of ['obstacles-atlas.png', 'obstacles-preview.png']) {
+      const a = decodePng(built[f]), b = decodePng(readFileSync(join(DIR, f)));
+      ok(a.w === b.w && a.h === b.h && a.rgba.equals(b.rgba), `${f} regenerates pixel for pixel`);
+      if (!built[f].equals(readFileSync(join(DIR, f)))) console.log(`note: ${f} compressed bytes differ (zlib build), pixels compared instead`);
     }
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  }
 
   section('preview');
   const prev = decodePng(readFileSync(join(DIR, 'obstacles-preview.png'))), P = meta.preview;

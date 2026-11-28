@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // PEPE RUN obstacle pack generator (editable source, Node standard library only, deterministic).
 //   node media/obstacles/generate.mjs            -> rewrites obstacles-atlas.png, obstacles-preview.png, obstacles.json
-//   node media/obstacles/generate.mjs --out DIR  -> writes the same three files into DIR (used by check.mjs)
+//   node media/obstacles/generate.mjs --out DIR  -> writes the same three files into DIR
+// check.mjs calls buildAll() in-process: no child process, no temporary directory.
 // The legacy 256x128 sheet obstacles.png is NOT rewritten: it is the imported v1 art, reproduced pixel for
 // pixel by legacy-v1.mjs and verified by check.mjs.
 //
@@ -9,7 +10,7 @@
 // 1:1 over the simulation rect makes the visible art the collision box: opaque pixels touch all four
 // edges, the silhouette is identical in every frame and only interior colours animate.
 import { writeFileSync, mkdirSync } from 'node:fs';
-import { deflateSync, crc32 } from 'node:zlib';
+import { deflateSync } from 'node:zlib';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildLegacy } from './legacy-v1.mjs';
@@ -137,6 +138,9 @@ export function layout() {
 }
 
 // ---------- PNG encoding ----------
+// Own CRC-32 (zlib.crc32 only exists in recent Node releases).
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(b) { let c = 0xffffffff; for (const x of b) c = CRC_TABLE[(c ^ x) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
 export function encodePng(rgba, w, h) {
   const raw = Buffer.alloc(h * (w * 4 + 1));
   for (let y = 0; y < h; y++) rgba.copy(raw, y * (w * 4 + 1) + 1, y * w * 4, (y + 1) * w * 4);
