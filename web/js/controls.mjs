@@ -78,7 +78,7 @@ export function bindControls({ target = globalThis, controls, jumpEl, duckEl, on
   };
 
   // any first key/pointer gesture may unlock audio (browser autoplay policy); never alters inputs
-  for (const t of ['pointerdown', 'keydown']) on(target, t, () => { if (onGesture) onGesture(); }, true);
+  for (const t of ['pointerdown', 'keydown']) on(target, t, (e) => { if (e.isTrusted) onGesture?.(); }, true);
   on(target, 'keydown', (e) => {
     if (e.defaultPrevented || e.isComposing || (isTyping && isTyping(e))) return;
     const source = e.composedPath?.()[0] || e.target;
@@ -94,7 +94,7 @@ export function bindControls({ target = globalThis, controls, jumpEl, duckEl, on
       // a press that starts or replays the run is consumed by that action, not sent as a jump
       if (e.repeat) return;
       if (onAction && onAction('input', bit) === true) { controls.held.set('key:' + e.code, 0); return; }
-      controls.press('key:' + e.code, bit);
+      controls.press('key:' + e.code, bit, e);
       return;
     }
     if (e.repeat) return;
@@ -103,21 +103,22 @@ export function bindControls({ target = globalThis, controls, jumpEl, duckEl, on
     else if (e.code === 'KeyM') onAction && onAction('mute');
   });
   on(target, 'keyup', (e) => {
-    controls.release('key:' + e.code);
+    controls.release('key:' + e.code, e);
   });
-  on(target, 'blur', () => controls.releaseAll());
+  on(target, 'blur', (e) => controls.releaseAll(e));
 
   const pad = (el, bit) => {
     on(el, 'pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
       e.preventDefault();
+      const consumed = onAction?.('input', bit) === true;
+      if (!consumed && controls.press('ptr:' + bit + ':' + e.pointerId, bit, e) === false) return;
       try { el.setPointerCapture(e.pointerId); } catch { /* not supported */ }
       el.setAttribute('aria-pressed', 'true');
-      if (onAction && onAction('input', bit) === true) return;
-      controls.press('ptr:' + bit + ':' + e.pointerId, bit);
     });
     const up = (e) => {
+      if (controls.release('ptr:' + bit + ':' + e.pointerId, e) === false) return;
       el.setAttribute('aria-pressed', 'false');
-      controls.release('ptr:' + bit + ':' + e.pointerId);
     };
     on(el, 'pointerup', up);
     on(el, 'pointercancel', up);

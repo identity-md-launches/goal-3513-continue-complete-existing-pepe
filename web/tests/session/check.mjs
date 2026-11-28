@@ -128,7 +128,13 @@ await t('keyboard and trusted touch go only to createPaidRunClient as ordered ed
   try {
     await p.startPaid();
     const practiceTick = p.ctl.session.cur ? p.ctl.session.cur.tick : null, practicePhase = p.ctl.session.phase;
-    p.key('keydown', 'Space'); p.key('keydown', 'Space', { repeat: true }); p.key('keyup', 'Space');
+    const press = p.key('keydown', 'Space');
+    p.key('keydown', 'Space', { repeat: true });
+    p.key('keyup', 'Space', { isTrusted: false }); // cannot release a held paid control
+    fire(p.win, p.win, 'blur', { isTrusted: false });
+    p.key('keyup', 'Space');
+    p.ctl.play.controls.press('key:Space', 1, press); // can't reuse a consumed object
+    p.key('keydown', 'ArrowUp', { eventPhase: 0 }); // no active dispatch
     p.key('keydown', 'ArrowUp', { isTrusted: false }); p.key('keyup', 'ArrowUp', { isTrusted: false });
     fire(p.win, p.$('btn-duck'), 'pointerdown', { pointerId: 7 }); fire(p.win, p.$('btn-duck'), 'pointerup', { pointerId: 7 });
     fire(p.win, p.$('btn-jump'), 'pointerdown', { pointerId: 8, isTrusted: false });

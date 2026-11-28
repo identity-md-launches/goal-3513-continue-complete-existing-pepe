@@ -56,7 +56,7 @@ export function makeDoc(html) {
 }
 /** Dispatch like a browser: window capture listeners, then the target, then window bubble listeners. */
 export function fire(win, target, type, props = {}) {
-  const e = { type, isTrusted: true, target, repeat: false, isComposing: false, defaultPrevented: false, pointerId: 1, ...props,
+  const e = { type, isTrusted: true, eventPhase: 2, target, repeat: false, isComposing: false, defaultPrevented: false, pointerId: 1, ...props,
     composedPath: () => [target], preventDefault() { this.defaultPrevented = true; } };
   for (const l of [...(win.ls[type] || [])]) if (l.capture) l.fn(e);
   if (target !== win) for (const l of [...(target.ls[type] || [])]) l.fn(e);

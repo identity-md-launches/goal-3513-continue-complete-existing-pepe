@@ -433,7 +433,15 @@ export function createPlayController({ practice, controls, audio = null, worldOf
   wall = () => Date.now(), setTimer = globalThis.setTimeout, clearTimer = globalThis.clearTimeout, snapshotMs = 1000, retryMs = 250,
   maxRetries = 3, resultRetries = 5, onChange = () => {} } = {}) {
   if (!practice || !controls || typeof Feed !== 'function') throw new Error('play controller needs practice, controls and a view feed');
-  let mode = 'practice', link = 0, trusted = false, p = null;
+  let mode = 'practice', link = 0, p = null;
+  // Native dispatch can checkpoint microtasks between listeners. Trust belongs
+  // to this event and is checked synchronously at the input edge.
+  const consumedEvents = new WeakSet();
+  function acceptEvent(event, types) {
+    if (event?.isTrusted !== true || !event.eventPhase || !types.includes(event.type) || consumedEvents.has(event)) return false;
+    consumedEvents.add(event);
+    return true;
+  }
   const changed = () => { try { onChange(api()); } catch { /* UI */ } };
   const cue = (t, d) => { try { audio?.onGameEvent(t, d); } catch { /* audio is optional */ } };
 
@@ -468,7 +476,7 @@ export function createPlayController({ practice, controls, audio = null, worldOf
     for (const [b, n] of BITS) if (bits & b) send(n + '_end');
   }
   function paidPress(id, bits) {
-    if (!trusted || p.idsOf.has(id)) return;
+    if (p.idsOf.has(id)) return;
     p.idsOf.set(id, bits);
     for (const [b] of BITS) if (bits & b) { const s = p.held.get(b); if (!s.size) edge(b, 'start'); s.add(id); }
   }
@@ -482,9 +490,20 @@ export function createPlayController({ practice, controls, audio = null, worldOf
   /** ControlState-compatible router handed to bindControls: practice gets its ControlState, paid gets edges. */
   const routed = {
     get held() { return controls.held; },
-    press(id, bit) { if (mode === 'practice') return controls.press(id, bit); if (p) paidPress(id, bit); },
-    release(id) { if (mode === 'practice') return controls.release(id); if (p) paidRelease(id); },
-    releaseAll() { controls.releaseAll(); if (mode === 'paid' && p) paidReleaseAll(); },
+    press(id, bit, event) {
+      if (mode === 'practice') return controls.press(id, bit);
+      if (!p || !acceptEvent(event, ['keydown', 'pointerdown'])) return false;
+      paidPress(id, bit);
+    },
+    release(id, event) {
+      if (mode === 'practice') return controls.release(id);
+      if (!p || !acceptEvent(event, ['keyup', 'pointerup', 'pointercancel', 'lostpointercapture'])) return false;
+      paidRelease(id);
+    },
+    releaseAll(event) {
+      controls.releaseAll();
+      if (mode === 'paid' && p && acceptEvent(event, ['blur'])) paidReleaseAll();
+    },
   };
 
   // ---------- errors / recovery ----------
@@ -700,8 +719,6 @@ export function createPlayController({ practice, controls, audio = null, worldOf
   }
   function primary(nowMs) { if (mode === 'practice') return practice.primary(nowMs); return exitPaid(); }
   function pauseButton() { if (mode === 'practice') return practice.pause('user'); onAction('pause'); return false; }
-  /** Capture-phase hook: only trusted (user-agent generated) events can create paid input edges. */
-  function noteEvent(e) { trusted = e?.isTrusted === true; queueMicrotask(() => { trusted = false; }); }
 
   function describe() {
     if (mode === 'practice') return Object.freeze({ owner: 'practice', phase: practice.phase });
@@ -713,6 +730,6 @@ export function createPlayController({ practice, controls, audio = null, worldOf
       cutoff: p.cutoff, renewing: p.renewing, result: p.result });
   }
   function api() { return describe(); }
-  return Object.freeze({ controls: routed, get mode() { return mode; }, describe, frame, onAction, primary, pauseButton, noteEvent,
+  return Object.freeze({ controls: routed, get mode() { return mode; }, describe, frame, onAction, primary, pauseButton,
     beginPaid, invalidate, renew, visibility, exitPaid, get paidWallet() { return p && mode === 'paid' ? p.wallet : null; } });
 }

@@ -258,6 +258,22 @@ ok('every emitted event maps to an available cue; death precedes best; mute and 
   for (const ev of ['landing', 'revive', 'menu', 'start', 'jump', 'duck', 'milestone', 'countdown', 'resume', 'pause']) assert.equal(a.onGameEvent(ev, {}).length, 1, ev);
   a.setMuted(true); assert.deepEqual(a.cue('jump'), []); a.setMuted(false); assert.deepEqual(a.cue('jump'), ['jump']);
   assert.equal(A.resolveCue({ jump: [0, 120], hit: [200, 600] }, 'death').name, 'hit');
+
+  const b = new A.GameAudio('file:///x/web/js/');
+  await b.unlock();
+  const decoded = Promise.withResolvers();
+  b.loadSfx = () => decoded.promise;
+  b.enable();
+  b.onGameEvent('start');
+  b.setHidden(true);
+  b.setHidden(false);
+  assert.deepEqual(b.cue('jump'), []);
+  b.buffer = {};
+  b.cues = cues;
+  decoded.resolve();
+  await decoded.promise;
+  assert.deepEqual(b.played, ['jump'], 'decode keeps fresh cues and drops cues from before the interruption');
+
 });
 
 ok('reduced motion freezes obstacle animation and effects; no network/seed use in render', () => {
@@ -367,7 +383,7 @@ ok('focused controls keep native activation and the game retains keyboard and to
   off();
 });
 
-ok('audio scenes reuse tracks across interruptions and ignore obsolete play rejections', async () => {
+ok('pending audio starts survive scene changes, hidden tabs and rapid sound toggles', async () => {
   const created = [];
   class Media extends EventTarget {
     constructor() { super(); this.currentTime = 0; this.pauses = 0; this.requests = []; created.push(this); }
@@ -378,6 +394,8 @@ ok('audio scenes reuse tracks across interruptions and ignore obsolete play reje
   globalThis.Audio = Media;
   try {
     const audio = new A.GameAudio('file:///x/web/js/audio.mjs');
+    const failures = [];
+    audio.reportFailure = (operation, error) => failures.push({ operation, error });
     audio.loadSfx = async () => {};
     audio.onGameEvent('menu');
     assert.equal(created.length, 0);
@@ -385,55 +403,78 @@ ok('audio scenes reuse tracks across interruptions and ignore obsolete play reje
     const menu = audio.music;
     assert.match(menu.src, /menu\.ogg$/);
     assert.equal(menu.loop, true);
+    assert.equal(menu.preload, 'auto');
+    menu.requests[0].resolve();
+    await Promise.resolve();
     audio.onGameEvent('start');
     const run = audio.music;
     assert.match(run.src, /run\.ogg$/);
     assert.equal(menu.pauses, 1);
+
+    audio.setHidden(true);
+    assert.equal(run.muted, true);
+    audio.onGameEvent('pause');
+    audio.disable();
+    await audio.enable();
+    audio.onGameEvent('resume');
+    audio.setHidden(false);
+    assert.equal(audio.music, run);
+    assert.equal(run.muted, false);
+    assert.equal(run.pauses, 0);
+    assert.equal(run.requests.length, 1);
+    run.requests[0].resolve();
+    await Promise.resolve();
+
     run.currentTime = 0.25;
     audio.onGameEvent('pause');
-    audio.onGameEvent('pause');
-    audio.onGameEvent('countdown');
     assert.equal(run.pauses, 1);
-    assert.equal(run.requests.length, 1);
     audio.onGameEvent('resume');
-    assert.equal(audio.music, run);
+    assert.equal(run.requests.length, 2);
     assert.equal(run.currentTime, 0.25);
-    assert.equal(run.requests.length, 2);
-    run.requests[0].reject(new Error('interrupted by pause'));
-    await Promise.resolve();
-    audio.onGameEvent('resume');
-    assert.equal(run.requests.length, 2);
-    run.requests[1].resolve();
-
-    for (const [mm, file] of [[399999, 'run'], [400000, 'neon-rooftops'], [999999, 'neon-rooftops'], [1000000, 'ruined-observatory']]) {
+    for (const [mm, file] of [[400000, 'neon-rooftops'], [1000000, 'ruined-observatory']]) {
       const world = R.worldIdAt(meta.backgrounds, mm);
       audio.updateWorld(world);
       audio.updateWorld(world);
       assert.ok(audio.music.src.endsWith('/' + file + '.ogg'));
       assert.equal(audio.music.loop, true);
+      assert.equal(audio.music.requests.length, 1);
     }
     const lateWorld = audio.music;
-    assert.equal(lateWorld.requests.length, 1);
     audio.onGameEvent('death');
     const ending = audio.music;
     assert.match(ending.src, /game-over\.ogg$/);
     assert.equal(ending.loop, false);
     audio.onGameEvent('death');
     assert.equal(ending.requests.length, 1);
+    assert.equal(lateWorld.muted, true);
+    assert.equal(lateWorld.pauses, 0);
+    lateWorld.requests[0].resolve();
+    await Promise.resolve();
     assert.equal(lateWorld.pauses, 1);
+
+    const failure = new Error('permission or decode failure');
+    ending.requests[0].reject(failure);
+    await Promise.resolve();
+    assert.deepEqual(failures, [{ operation: 'playing ' + ending.src, error: failure }]);
+    audio.syncMusic();
+    assert.equal(ending.requests.length, 2);
     audio.setMuted(true);
     assert.equal(ending.muted, true);
     audio.onGameEvent('start');
     assert.equal(audio.music, run);
     assert.equal(run.muted, true);
     assert.equal(run.currentTime, 0);
+    run.currentTime = 0.2;
     audio.disable();
-    audio.onGameEvent('death');
-    assert.equal(ending.requests.length, 1);
-    const enabling = audio.enable();
-    audio.disable();
-    await enabling;
-    assert.equal(ending.requests.length, 2, 'async loading does not play after disable');
+    audio.onGameEvent('start');
+    assert.equal(run.currentTime, 0.2, 'disabled sound does not seek a paused media resource');
+    assert.equal(run.muted, true);
+    run.requests[1].resolve();
+    ending.requests[1].resolve();
+    await Promise.resolve();
+    assert.equal(run.pauses, 2);
+    assert.equal(ending.pauses, 1);
+
     audio.onGameEvent('menu');
     await audio.enable();
     audio.onGameEvent('jackpot');

@@ -159,8 +159,6 @@ export async function boot(env = {}) {
   }
 
   // ---- input: every source goes through the play controller ----
-  // capture-phase trust marker first, so untrusted synthetic events can never create paid edges
-  for (const t of ['keydown', 'keyup', 'pointerdown', 'pointerup', 'pointercancel']) win.addEventListener(t, (e) => play.noteEvent(e), true);
   const unbind = bindControls({
     target: win, controls: play.controls, jumpEl: el.jump, duckEl: el.duck,
     isTyping: (e) => e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName),
@@ -174,6 +172,7 @@ export async function boot(env = {}) {
   el.pause.addEventListener('click', () => play.pauseButton());
   // tapping the playfield jumps: practice starts/replays; paid sends a trusted jump edge and releases on lift
   el.canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
     e.preventDefault();
     if (play.mode === 'practice') {
       if (session.input(mono())) return;
@@ -181,9 +180,10 @@ export async function boot(env = {}) {
       play.controls.release('canvas:' + e.pointerId);
       return;
     }
-    play.controls.press('canvas:' + e.pointerId, 1);
+    if (play.controls.press('canvas:' + e.pointerId, 1, e) === false) return;
+    try { el.canvas.setPointerCapture(e.pointerId); } catch { /* pointer already inactive */ }
   });
-  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) el.canvas.addEventListener(t, (e) => { if (play.mode === 'paid') play.controls.release('canvas:' + e.pointerId); });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) el.canvas.addEventListener(t, (e) => { if (play.mode === 'paid') play.controls.release('canvas:' + e.pointerId, e); });
   el.reset.addEventListener('click', () => {
     if (win.confirm('Delete your local practice best and ranking?')) { records.reset(); achievements.reset(); app?.refresh(); session.result = null; renderRanking(); lastHudKey = ''; }
   });
@@ -198,9 +198,14 @@ export async function boot(env = {}) {
   el.sound.addEventListener('click', toggleSound);
 
   // ---- tab suspension: practice pauses fairly; a paid run is never paused (server clock) ----
-  doc.addEventListener('visibilitychange', () => play.visibility(!!doc.hidden));
-  win.addEventListener('pagehide', () => play.visibility(true));
-  win.addEventListener('blur', () => { if (play.mode === 'practice') session.pause('blur'); else play.controls.releaseAll(); });
+  function visibility(hidden) {
+    audio.setHidden?.(hidden);
+    play.visibility(hidden);
+  }
+  doc.addEventListener('visibilitychange', (e) => { if (e.isTrusted) visibility(!!doc.hidden); });
+  win.addEventListener('pagehide', (e) => { if (e.isTrusted) visibility(true); });
+  win.addEventListener('pageshow', (e) => { if (e.isTrusted) visibility(!!doc.hidden); });
+  win.addEventListener('blur', (e) => { if (e.isTrusted && play.mode === 'practice') session.pause('blur'); });
 
   // ---- resize ----
   const RO = env.ResizeObserver === undefined ? globalThis.ResizeObserver : env.ResizeObserver;

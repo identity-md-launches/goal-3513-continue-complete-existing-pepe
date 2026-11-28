@@ -29,6 +29,7 @@ const WORLD_TRACKS = new Map([
 
 // Every event the session/runtime/UI can emit. check.mjs asserts each resolves to a cue in cues.json.
 export const EVENTS = ['menu', 'start', 'jump', 'duck', 'landing', 'milestone', 'revive', 'death', 'best', 'pause', 'resume', 'countdown', 'click', 'purchase', 'royal', 'jackpot'];
+const MAX_CUE_LOAD_DELAY_MS = 400;
 export const BEST_AFTER_DEATH_MS = 120; // gap between the death cue ending and the best cue
 
 // Event → candidate cue names, first one present in cues.json wins.
@@ -74,7 +75,11 @@ export class GameAudio {
     this.scene = 'menu';
     this.worldTrack = 'run';
     this.tracks = new Map();
-    this.playRequest = null;
+    this.pendingMusic = new Set();
+    this.rewindTracks = new Set();
+    this.activeMusic = null;
+    this.hidden = false;
+    this.cueEpoch = 0;
     this.resuming = null;
     this.sources = new Set();
     this.loading = null;
@@ -90,11 +95,11 @@ export class GameAudio {
     if (!this.ctx && AC) {
       this.ctx = new AC();
       this.master = this.ctx.createGain();
-      this.master.gain.value = this.muted ? 0 : 1;
+      this.master.gain.value = this.muted || this.hidden ? 0 : 1;
       this.master.connect(this.ctx.destination);
     }
     if (this.ctx && (this.ctx.state === 'suspended' || this.ctx.state === 'interrupted')) {
-      this.resuming ??= this.ctx.resume().catch(() => {}).finally(() => { this.resuming = null; });
+      this.resuming ??= this.ctx.resume().catch(error => this.reportFailure('resuming effects', error)).finally(() => { this.resuming = null; });
       await this.resuming;
     }
     return this.ctx?.state === 'running';
@@ -127,7 +132,7 @@ export class GameAudio {
   }
 
   syncMusic() {
-    if (this.scene === 'paused') { this.stopMusic(); return; }
+    if (this.hidden || this.scene === 'paused') { this.stopMusic(); return; }
     this.playMusic(this.scene === 'running' ? this.worldTrack : this.scene);
   }
 
@@ -142,18 +147,36 @@ export class GameAudio {
   async loadSfx() {
     try {
       const [cuesRes, wavRes] = await Promise.all([fetch(this.url('cues')), fetch(this.url('sfx'))]);
-      if (cuesRes.ok) this.cues = await cuesRes.json();
-      if (wavRes.ok && this.ctx) this.buffer = await this.ctx.decodeAudioData(await wavRes.arrayBuffer());
-    } catch { /* missing media: stay silent */ }
+      if (!cuesRes.ok || !wavRes.ok) throw new Error('Cue sheet HTTP ' + cuesRes.status + ', effects HTTP ' + wavRes.status);
+      this.cues = await cuesRes.json();
+      if (this.ctx) this.buffer = await this.ctx.decodeAudioData(await wavRes.arrayBuffer());
+    } catch (error) {
+      this.reportFailure('loading effects', error);
+      this.loading = null;
+    }
   }
 
   setMuted(m) {
+    if (this.muted !== !!m) this.cueEpoch++;
     this.muted = !!m;
-    if (this.master) this.master.gain.value = this.muted ? 0 : 1;
-    if (this.music) this.music.muted = this.muted;
+    if (this.master) this.master.gain.value = this.muted || this.hidden ? 0 : 1;
+    if (this.activeMusic) this.activeMusic.muted = this.muted;
+  }
+
+  setHidden(hidden) {
+    if (this.hidden === !!hidden) return;
+    this.hidden = !!hidden;
+    this.cueEpoch++;
+    if (this.master) this.master.gain.value = this.muted || this.hidden ? 0 : 1;
+    this.syncMusic();
+  }
+
+  reportFailure(operation, error) {
+    console.error('PEPE RUN audio failed while ' + operation, error);
   }
 
   disable() {
+    this.cueEpoch++;
     this.enabled = false;
     this.stopMusic();
     for (const source of this.sources) source.stop();
@@ -161,14 +184,15 @@ export class GameAudio {
   }
 
   playMusic(track = this.track ?? 'run') {
-    if (!this.enabled) return;
+    if (!this.enabled || this.hidden) return;
     this.setTrack(track);
     if (!this.music) {
       const music = new Audio();
-      music.preload = 'none';
+      music.preload = 'auto';
       music.loop = this.track !== 'gameOver' && this.track !== 'jackpot';
       music.volume = 0.45;
       music.src = this.url(MUSIC_TRACKS[this.track]);
+      music.addEventListener('error', () => this.reportFailure('loading ' + music.src, music.error?.message || music.error));
       if (this.track === 'jackpot') music.addEventListener('ended', () => {
         if (this.scene === 'jackpot' && this.music === music && this.enabled) {
           this.scene = 'menu';
@@ -178,22 +202,35 @@ export class GameAudio {
       this.tracks.set(this.track, music);
       this.music = music;
     }
-    if (this.playRequest) return;
-    const request = {};
     const music = this.music;
-    this.playRequest = request;
+    if (this.rewindTracks.delete(this.track) && music.currentTime > 0) music.currentTime = 0;
+    if (this.activeMusic === music) return;
+    this.activeMusic = music;
     music.muted = this.muted;
-    Promise.resolve(music.play()).catch(() => {
-      if (this.playRequest === request) this.playRequest = null;
-    });
+    if (this.pendingMusic.has(music)) return;
+
+    this.pendingMusic.add(music);
+    const failed = error => {
+      this.pendingMusic.delete(music);
+      if (this.activeMusic === music) this.activeMusic = null;
+      this.reportFailure('playing ' + music.src, error);
+    };
+    try {
+      Promise.resolve(music.play()).then(() => {
+        this.pendingMusic.delete(music);
+        if (this.activeMusic !== music) music.pause();
+      }, failed);
+    } catch (error) { failed(error); }
   }
 
-  stopMusic(rewind = false) {
-    if (this.playRequest) {
-      this.playRequest = null;
-      this.music.pause();
-    }
-    if (rewind && this.music) this.music.currentTime = 0;
+  stopMusic() {
+    const music = this.activeMusic;
+    if (!music) return;
+    this.activeMusic = null;
+    // Silence immediately. Let pending startup settle before pausing so a
+    // quick scene, visibility or sound toggle can reuse the same media load.
+    music.muted = true;
+    if (!this.pendingMusic.has(music)) music.pause();
   }
 
   /**
@@ -201,7 +238,16 @@ export class GameAudio {
    * a caller only asks for 'best'; pass { solo: true } for the bare cue. Returns the scheduled cue names.
    */
   cue(event, { solo = false } = {}) {
-    if (!this.enabled || !this.ctx || !this.buffer || this.muted) return [];
+    if (!this.enabled || !this.ctx || this.muted || this.hidden) return [];
+    if (!this.buffer) {
+      const epoch = this.cueEpoch, requested = performance.now();
+      this.loading?.then(() => {
+        if (this.buffer && this.cueEpoch === epoch && performance.now() - requested <= MAX_CUE_LOAD_DELAY_MS) {
+          this.cue(event, { solo });
+        }
+      });
+      return [];
+    }
     const out = [];
     let when = this.ctx.currentTime;
     const seq = event === 'best' && !solo ? ['death', 'best'] : [event];
@@ -230,21 +276,19 @@ export class GameAudio {
     if (type === 'start') {
       this.scene = 'running';
       this.worldTrack = 'run';
-      const run = this.tracks.get('run');
-      if (run) run.currentTime = 0;
+      this.rewindTracks.add('run');
     } else if (type === 'death') {
       if (this.scene === 'gameOver') return [];
       this.scene = 'gameOver';
-      const ending = this.tracks.get('gameOver');
-      if (ending) ending.currentTime = 0;
+      this.rewindTracks.add('gameOver');
     } else if (type === 'pause') this.scene = 'paused';
     else if (type === 'resume') this.scene = 'running';
     else if (type === 'menu') this.scene = 'menu';
     else if (type === 'jackpot' && this.scene === 'menu') {
       this.scene = 'jackpot';
-      const jackpot = this.tracks.get('jackpot');
-      if (jackpot) jackpot.currentTime = 0;
+      this.rewindTracks.add('jackpot');
     } else return this.cue(type);
+    this.cueEpoch++;
     this.syncMusic();
     if (type === 'death' && detail.newBest) return this.cue('best');
     return this.cue(type);
