@@ -1,5 +1,5 @@
 // Regenerates game/fixtures/replays.json. Run: npm run fixtures:game
-// Only rerun when RULES_VERSION changes; the committed fixtures pin rules v1.
+// The archived replays-v1.json is immutable. This generator writes only current-rule fixtures.
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
@@ -20,7 +20,7 @@ function record(name, description, seed, royal, inputs) {
   return {
     name,
     description,
-    seed,
+    seed: s.seed,
     royal,
     inputs: encodeInputs(inputs),
     expected: {
@@ -62,6 +62,8 @@ function lcgMasks(seed, n) {
 }
 
 const fixtures = [];
+const fullSeed = '0x' + '89abcdef'.repeat(7) + '00000001';
+fixtures.push(record('full-entropy-seed', 'Paid bytes32 seed with nonzero high 224 bits; Royal idle collisions.', fullSeed, true, untilDeath(fullSeed, true, [], 0)));
 fixtures.push(record('idle-death', 'No input: dies on the first obstacle.', 1, false, untilDeath(1, false, [], 0)));
 fixtures.push(record('royal-two-collisions', 'Royal, no input: first contact consumes the life, second kills.', 1, true, untilDeath(1, true, [], 0)));
 {

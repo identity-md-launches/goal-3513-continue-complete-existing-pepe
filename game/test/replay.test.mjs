@@ -24,7 +24,10 @@ for (const f of fixtures.fixtures) {
     for (const m of inputs) {
       s = stepRun(s, m);
       const cp = cps.get(s.tick);
-      if (cp) assert.equal(hashState(s), cp.hash, `checkpoint tick ${s.tick}`);
+      if (cp) {
+        assert.equal(hashState(s), cp.hash, `checkpoint tick ${s.tick}`);
+        assert.equal(serializeState(deserializeState(serializeState(s))), serializeState(s));
+      }
     }
     const e = f.expected;
     assert.equal(s.tick, e.tick);

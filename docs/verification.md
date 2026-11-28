@@ -1,87 +1,146 @@
-# RunVerifier integration
+# RunVerifier v3 integration and validation
 
-Deploy `RunVerifier` with no constructor arguments. Pass that deployment's address as the first argument
-to the RunArcade constructor. RunArcade calls the verifier directly and the verifier uses its immediate
-caller, the RunArcade address, as the EIP-712 `verifyingContract`. Off-chain clients can compute the digest
-locally or query a digest helper with the ledger as the `eth_call` sender.
+`RunVerifier` remains stateless, with no owner, funds, withdrawal, score storage or winner-selection
+path. Deploy it without constructor arguments and pass its address to the ledger. It verifies
+EIP-712 signatures for the **calling ledger** (`msg.sender`), using the live chain ID and version `3`.
+An arbitrary user's successful call with their own supplied signer is not authority in the ledger.
 
-The EIP-712 domain uses name `RunVerifier`, version `2` (protocol v2; version `1` vectors are kept below for reference only), the live chain ID (1 for Ethereum mainnet), and the calling ledger address. All types below use the exact field names and order shown.
+The current deterministic rules hash is
+`0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338`.
+The rules manifest and all imported engine source hashes are in `game/rules-manifest.json`.
+See [protocol.md](protocol.md) for PRF encoding, witness timing, schemas and migration.
 
-```text
+## Typed data and ABI
+
+```
 EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)
 Admission(address wallet,uint8 action,uint256 sku,uint256 epoch,uint256 nonce,uint256 expiry,bytes32 rulesHash,bytes32 termsHash,bytes32 policyHash,bytes32 seedCommitment)
 Score(address wallet,bytes32 sessionId,uint256 epoch,uint256 distanceMeters,bool royal,bytes32 seedCommitment,bytes32 rulesHash,bytes32 replayHash,uint256 expiry)
 ```
 
-The digest is `keccak256(0x1901 || domainSeparator || structHash)`. Each struct hash is the Keccak-256 of the ABI encoding of the type hash followed by the fields. The domain struct encodes the Keccak-256 hashes of the UTF-8 name and version as its second and third words.
+Name is `RunVerifier`, version is `3`, chain is Ethereum 1 (Sepolia tests 11155111), verifyingContract
+is the ledger. The field layouts are unchanged from v2. Digest is
+`keccak256(0x1901 || domainSeparator || keccak256(abi.encode(typehash,fields...)))`.
+Sign the digest directly, not an Ethereum personal-message prefix.
 
 | Field | Meaning |
 | --- | --- |
-| `wallet` | Wallet authorized to purchase or credited with the verified run |
-| `action`, `sku` | Ledger-defined purchase action and product identifiers. Both are signed. |
-| `epoch` | Ledger-defined weekly epoch identifier |
-| `nonce` | Ledger-tracked single-use admission identifier |
-| `sessionId` | `bytes32(entryId)` of the ledger entry that paid for the run; single use |
-| `distanceMeters` | Verified distance in whole meters |
-| `royal` | Royal status for the run |
-| `seedCommitment` | Per-entry commitment to the server seed secret, signed in the Admission before payment and repeated in the Score (see `docs/protocol.md`) |
-| `termsHash`, `policyHash` | keccak256 of the exact published terms / eligibility-policy document bytes the wallet accepted |
-| `rulesHash` | `keccak256(canonicalJSON({domain:"PEPE_RUN_RULES_V1",engineSha256,rulesVersion}))` of `game/engine.mjs` |
-| `replayHash` | Hash committing to the validated replay |
-| `expiry` | Inclusive Unix timestamp in seconds |
+| `wallet` | The paying/credited wallet |
+| `action`, `sku` | Exact ledger purchase action and cosmetic/weekly entitlement ID |
+| `epoch`, `nonce` | Weekly epoch and consumed admission nonce |
+| `sessionId` | `bytes32(entryId)` of the one paid entry |
+| `distanceMeters` | Independently replayed integer `floor(distanceMm/1000)` |
+| `royal` | The ledger's immutable entitlement for this entry |
+| `seedCommitment` | Admission's prepayment seed commitment, repeated exactly in score |
+| `rulesHash` | Exact versioned rules manifest digest, repeated exactly from admission |
+| `termsHash`, `policyHash` | Hashes of the published and accepted document bytes |
+| `replayHash` | The store's immutable replay digest, verified against the witnessed history |
+| `expiry` | Inclusive UNIX timestamp in seconds; chosen once per session, never re-signed with a new value |
 
-## ABI
+Verification helpers return `true` or revert. `domainSeparator`, `admissionDigest`, `scoreDigest`,
+`verifyAdmission` and `verifyScore` keep their ABI. `verifyScore(score,authority,replayVerifier,
+authoritySignature,replaySignature)` requires distinct nonzero score-role addresses. Signatures are
+65-byte `r||s||v`, nonzero r/s, low s, and v = 27 or 28. The recovered address must match its role.
+Invalid role configuration throws `InvalidRoles`; elapsed expiry throws `Expired`; malformed or
+incorrect signatures throw `InvalidSignature`. Expiry equality remains accepted, with the ledger
+separately enforcing the stricter weekly receipt deadline.
 
-All methods are `view`. The verification methods return `true` on success and revert on failure.
-
-| Canonical ABI signature | Selector | Returns |
-| --- | --- | --- |
-| `domainSeparator()` | `0xf698da25` | `bytes32` |
-| `ADMISSION_TYPEHASH()` | `0x29198182` | `bytes32` |
-| `SCORE_TYPEHASH()` | `0x944303a8` | `bytes32` |
-| `admissionDigest((address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32,bytes32,bytes32))` | `0x9339163a` | `bytes32` |
-| `scoreDigest((address,bytes32,uint256,uint256,bool,bytes32,bytes32,bytes32,uint256))` | `0x40dc5d1a` | `bytes32` |
-| `verifyAdmission((address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32,bytes32,bytes32),address,bytes)` | `0x5440b9d6` | `bool` |
-| `verifyScore((address,bytes32,uint256,uint256,bool,bytes32,bytes32,bytes32,uint256),address,address,bytes,bytes)` | `0x630243e9` | `bool` |
-| `SEED_COMMIT_TAG()` / `SEED_DERIVE_TAG()` | `0x55f22dea` / `0xf529380e` | `bytes32` |
-| `seedCommitment(address,uint256,bytes32)` | `0x8366fa6f` | `bytes32` (caller = ledger) |
-| `deriveSeed(uint256,bytes32,bytes32)` | `0xcf412c8a` | `uint32` (caller = ledger) |
-
-Selectors were checked against `forge inspect ... methodIdentifiers`.
-
-`verifyAdmission` takes the admission tuple, authority address and authority signature. `verifyScore` takes the score tuple, authority address, independent replay verifier address, authority signature and replay verifier signature, in that order. Both score signatures cover the same digest. Supply 65-byte secp256k1 signatures encoded as `r || s || v`, with 32 bytes each for `r` and `s`, low `s`, and one byte for `v` (27 or 28). Sign the EIP-712 digest directly. The ABI accepts ECDSA keys through address recovery.
-
-| Error | Condition |
+| Additional method/getter | Return / semantics |
 | --- | --- |
-| `InvalidRoles()` | A required role is zero, or the two score roles have the same address |
-| `Expired()` | Block timestamp is greater than signed expiry |
-| `InvalidSignature()` | Malformed or noncanonical signature, failed recovery, or recovered address differs from the expected role |
+| `RULES_VERSION()` | `peperun-physics/2` |
+| `RULES_HASH()` | bytes32 current manifest hash |
+| `SEED_DERIVATION_VERSION()` | 2 |
+| `SEED_COMMIT_TAG()` | Keccak of `PEPE_RUN_SEED_COMMIT_V1`, unchanged |
+| `SEED_DERIVE_TAG()` | Keccak of `PEPE_RUN_SEED_DERIVE_V2` |
+| `COURSE_PRF_TAG()` | Keccak of `PEPE_RUN_COURSE_PRF_V2` |
+| `seedCommitment(address,uint256,bytes32)` | unchanged commitment; caller = ledger |
+| `deriveSeed(uint256,bytes32,bytes32)` | **bytes32**, full mix; selector remains `0xcf412c8a` |
+| `deriveSeedLegacyV1(uint256,bytes32,bytes32)` | uint32, explicitly archive-only |
+| `courseBlock(bytes32,uint256)` | bytes32 keyed PRF output; engine draw is `uint32(bytes4(output))` |
 
-## Ledger and signer responsibilities
+The Solidity seed/PRF functions are encoding helpers, not finality or entropy attestations. They do
+not know the ledger's entry block, whether an RPC block is final, or whether a secret opens that
+entry's commitment. The indexer and independent verifier must prove those facts separately. Never
+query `courseBlock` with a live private seed through an untrusted RPC or publish it in a transaction.
 
-RunArcade must source role addresses from trusted configuration and pass them in the documented order. Users can call the verifier with arbitrary roles for their own caller domain. Their result has no authority in RunArcade. The score signing services must operate independently. The contract enforces distinct addresses, while role provisioning determines operational independence.
+## Immutable responsibilities outside this verifier
 
-RunArcade must match an admission to the intended wallet, purchase action, SKU and active epoch, and store the signed `rulesHash` and `seedCommitment` with the new entry ID. The `AdmissionConsumed` event records the signed `termsHash` and `policyHash`. It must require `score.sessionId == bytes32(entryId)` and `score.seedCommitment`/`rulesHash` equal to the values stored for that entry. It must match a score to the recorded session and its wallet, epoch, Royal status, seed commitment and rules hash, and enforce the applicable submission window. The authority and replay verifier must validate the score and replay under the agreed rules before signing. The game and ledger integration must agree on ID assignment, seed commitment and hash encoding, distance rounding, epoch numbering and replay serialization.
+The ledger must source role addresses from its immutable configuration and enforce wallet/action/SKU,
+prices, split, Sunday epoch, policy/terms/rules, admission nonce and score session consumption. It must
+match every score to the stored entry's wallet, epoch, Royal, seed commitment and rules hash, and enforce
+one score and lower-ID tie breaking. Settlement is permissionless, full-pot and without an owner veto
+or withdrawal. The authorized 25% sink transfer removes circulation but leaves token totalSupply
+unchanged; its destination and the developer recipient are fixed in the protocol documentation.
 
-RunArcade must atomically consume the admission nonce or score session before granting the corresponding effect and protect consumption from reentrancy. A valid signature can be submitted repeatedly to the stateless verifier until expiry. RunArcade owns purchases, funds, leaderboard updates, tie-breaking and settlement.
+The two score signers must independently authorize the same immutable score digest. Both must
+validate the live witness terminal receipt, and the replay verifier must reproduce the engine from
+initial state instead of trusting a provided checkpoint. The replay digest commits the store header and
+all ordered accepted inputs; the terminal root binds that digest to the live input chain and final state.
+Neither this stateless contract nor a JSON hash proves that inputs arrived live. Independent service
+operation, custody and witnessed evidence are required; an administrator must not possess both keys.
 
-## Digest vectors (v2, normative)
+`claimScore` in the role adapters must reserve `(domainSeparator,sessionId)` durably before any KMS
+call and refuse a different digest or terminal root on retry, restart or concurrency. Admission adapters
+cannot sign scores. The former function that called both signing keys was removed; its compatibility
+name now accepts a single role and rejects the old call shape. Receipt assembly has no signing access.
+These are integration requirements, not claims that a production witness or KMS exists in this checkout.
 
-Fixture values for testing only (Foundry signers use private keys 1 and 2). Chain ID `1`, ledger `0x1111111111111111111111111111111111111111`, wallet `0x2222222222222222222222222222222222222222`. Machine-readable copy: `backend/protocol/vectors.json`; `node backend/protocol/check.mjs` asserts that JS, the JSON file and `test/RunVerifier.t.sol` agree.
+## Cross-language vectors
 
-- Admission fields in order: wallet, `1`, `5`, `42`, `9`, `2000000000`, `bytes32(5)`, `bytes32(7)`, `bytes32(8)`, `bytes32(4)`.
-- Score fields in order: wallet, `bytes32(3)`, `42`, `1234`, `true`, `bytes32(4)`, `bytes32(5)`, `bytes32(6)`, `2000000000`. Numeric `bytes32` fixtures are left-padded.
+Machine-readable current and historical vectors: `backend/protocol/vectors.json`.
+The previous vector file is preserved as `backend/protocol/vectors-v2.json`. Fixture addresses and
+secrets here are **only the existing test-vector identities**, never production deployments or keys.
+Chain 1, ledger `0x1111111111111111111111111111111111111111`, wallet
+`0x2222222222222222222222222222222222222222`.
 
-| Value | Hex |
+Admission fields: wallet, 1, 5, 42, 9, 2000000000, bytes32(5), bytes32(7), bytes32(8), bytes32(4).
+Score fields: wallet, bytes32(3), 42, 1234, true, bytes32(4), bytes32(5), bytes32(6), 2000000000.
+Numeric bytes32 fixtures are left-padded.
+
+| Value | Hex/value |
 | --- | --- |
-| Domain separator | `0xac058b1c39d060b4471b3dde9f267d532462c6cddb5a1f4767440eb119f65a3b` |
-| Admission struct hash | `0x53ae2a43ae3e82f03edc4010c02765266d652674a23b393f2516b17dea68f3f1` |
-| Admission digest | `0x915ddd7dff55aa5e7af645647f87b134981537a4080b1e0c138c9334d68cf842` |
-| Score struct hash | `0x93baaaf97429aacf1f62edbbe8d3dba3f4b750f0a6b49671a448c12ad4811849` |
-| Score digest | `0x0a15720ce9dbb39bd9889f99e6759fc8a2cc0f5937a092f9d6e6d19b545f8b75` |
-| Seed commitment (secret `0x5e…5e`, wallet, nonce 9) | `0x034316df8448b42d0c37a9e1f545e4cd42a091b12fda4dfb529e562e2c8d07a3` |
-| Seed (entry 3, block hash `0xab…ab`) | `3417026948` |
+| v3 domain separator | `0x3035e66d83b8ecab89e87536f7c816f618d9e9d05647f755918b51666cf9a3cf` |
+| v3 admission digest | `0x57f006d2c0342e634e090b4ba3816f93b189aff405d558d1f2bcc25f8540ea19` |
+| v3 score digest | `0x6e2ac09d027fce3956c1416f05de9a9128eb5039e3fc406487c1ad6e39d814c8` |
+| Commitment: 32 bytes of `5e`, wallet, nonce 9 | `0x034316df8448b42d0c37a9e1f545e4cd42a091b12fda4dfb529e562e2c8d07a3` |
+| New full seed: entry 3, 32-byte block hash `ab` | `0x7d623efdcb2726c0877099239f7adb6aadc80eaa322a2c88b46903676e754f2b` |
+| Archive-only v1 seed for same inputs | `3417026948` |
 
-Legacy v1 (domain version `1`, 6-field Admission) values, kept so v1 evidence can be audited: domain `0x5554712f258a5cdf4b53d60556d6d01206ac547a67915166199694c6e699cd7b`, admission digest `0x463543220206e4cb38c9654822fd20fd5f02a756a5b61f3f7847d264f795a01a`, score digest `0xd06f5c333c1ff917a33683acdca4ba7aba724a2c4c45188fd12578a730f794e1`. v1 signatures are not accepted by the v2 contract.
+The JSON also pins four PRF blocks/draws for that seed and four for a seed differing only in its top
+bit, plus their first eight obstacles. The Solidity tests execute all eight PRF blocks/draws and the
+full-width derivation. JS checks the identical constants and a separate static ABI encoding. JS
+also flips each of the high 224 seed bits (leaving the old 32-bit suffix unchanged), requiring a
+different eight-obstacle course, and flips the low 32 bits at the PRF level. These regression checks
+establish non-truncation, not a new proof of the underlying cryptographic primitive.
 
-Run `node backend/protocol/check.mjs` (it runs `forge test --offline --match-path test/RunVerifier.t.sol` with solc 0.8.26 and writes build output under `test/scratch/`). No external libraries or RPC are needed.
+V2 archived domain is `0xac058b1c39d060b4471b3dde9f267d532462c6cddb5a1f4767440eb119f65a3b`;
+admission digest `0x915ddd7dff55aa5e7af645647f87b134981537a4080b1e0c138c9334d68cf842`;
+score digest `0x0a15720ce9dbb39bd9889f99e6759fc8a2cc0f5937a092f9d6e6d19b545f8b75`.
+They still recompute for archival audit, but their signatures fail against the v3 contract. V1
+six-field Admission/domain vectors also remain checked in JS. There is no migration by relabeling
+old signatures, replay hashes, seeds or fixture versions.
+
+## Local repair evidence and limits
+
+| Finding / requirement | Repair and regression evidence |
+| --- | --- |
+| Backend F1: recover 32-bit mulberry seed from visible obstacles | Full-width derivation + keyed Keccak PRF; every seed bit tested, JS/Solidity vectors, private seed representation |
+| Game E-03..06 replay decoding | Unique RLE, strict masks, fixed tick/text limits and bounded work before allocation |
+| Game E-03..06 checkpoint validation | Exact fields, scalar types/ranges, geometry/counter/life consistency, frozen engine states, oversized and malicious state rejection |
+| Game E-03..06 replay authority | Rebuild from trusted initial seed/Royal, compare complete state; plausible forged distance/seed/lives and trailing inputs rejected |
+| Schema/runtime mismatch | Client `clientTick` events, actual start-response fields, max16/2048 bytes, strict request/token/uint256 limits |
+| Two signers invoked in one helper | Separate role adapters; combined call fails; immutable digest reservation and retry/concurrency tests |
+| Post-hoc input substitution | Published live chain and terminal receipt interfaces; tests enforce witness ACK, local durability, then client ACK |
+| Compatibility / unchanged gameplay | All v1 fixture/checkpoint hashes preserved; v2 fixtures regenerated; existing jump/duck/geometry/Royal and broad course reachability tests retained |
+
+Scope limits remain open for downstream targets: durable witness/timing/fencing implementation;
+store migration and digest reservations; runtime recovery from witnessed input history; independent
+verifier/indexer/API integration; provisioned independent operators; full contract/system audits,
+Sepolia/fork execution, browser/mobile validation and rights/legal approvals. No mainnet deployment
+or paid-play enablement is claimed here. No missing requester value prevents this bounded component.
+
+Run `node game/check.mjs` from the repository root. It runs all game/protocol tests plus real
+`forge test --offline --use <solc-0.8.26> --match-path test/RunVerifier.t.sol` (256-case admission and
+score fuzz tests included). It locates the compiler or downloads the pinned binary into `test/scratch`
+and writes all build output there. A missing tool/compiler or failed assertion fails the check; no
+fixtures are regenerated by it. Root Foundry and npm configuration remain unchanged.

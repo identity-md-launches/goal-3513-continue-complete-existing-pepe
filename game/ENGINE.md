@@ -1,10 +1,12 @@
-# PEPE RUN simulation — rules `peperun-physics/1`
+# PEPE RUN simulation — rules `peperun-physics/2`
 
 `game/engine.mjs` is the single source of truth for PEPE RUN movement, course
 generation, collision and scoring. Free practice runs it in the browser, the game
 server runs it authoritatively, and the independent verifier replays submitted
-inputs with it. It has no imports, uses only integer arithmetic (all values stay
-far below 2^53), and is a pure function of `(seed, royal, input masks)`.
+inputs with it. Physics uses only integer arithmetic (all values stay
+far below 2^53), and is a pure function of `(seed, royal, input masks)`. The synchronous
+course PRF imports the existing vendored noble Keccak-256. Its complete browser import
+closure and source hashes are pinned by `game/rules-manifest.json`.
 
 Any change to a rule, a constant or the serialization below is a new rules version:
 bump `RULES_VERSION` and regenerate `game/fixtures/replays.json`
@@ -14,15 +16,18 @@ bump `RULES_VERSION` and regenerate `game/fixtures/replays.json`
 
 ```js
 import { createRun, stepRun, scoreOf, replay } from './game/engine.mjs';
-let s = createRun(seed /* uint32 */, royal /* boolean, default false */);
+let s = createRun(seed /* bytes32 lowercase hex */, royal /* boolean, default false */);
 s = stepRun(s, buttons /* 0..3 held mask */); // exactly one 1/60 s tick
 scoreOf(s).distanceM; // whole metres
 ```
 
-* `seed` must be an integer in `[0, 2^32)`; anything else throws `RangeError`.
+* Paid seeds are full bytes32 lowercase hex. `createPaidRun` enforces that representation.
+  `createRun(uint32)` remains a practice convenience via `practiceSeed`, a domain-separated
+  Keccak expansion. It always selects current rules; it never selects old mulberry rules.
+  `game/versions.mjs` selects archived v1 fixtures only by explicit `rulesVersion`.
 * `buttons` is the mask held **during** the tick: bit 0 (`1`) jump, bit 1 (`2`) duck.
   Anything other than an integer 0..3 throws.
-* `stepRun` never mutates its argument and returns a new state. On a dead state it
+* `stepRun` never mutates its argument and returns a new deeply frozen state. On a dead state it
   returns the same object unchanged (death is terminal; `tick` stops).
 * `replay(seed, royal, masks)` steps a fresh run through `masks`, stops at death,
   and returns `{ state, ticks, trailingInputs }`. A valid submission has
@@ -83,20 +88,25 @@ A full held jump lasts 40 airborne ticks and peaks at 100 px; a 1-tick tap peaks
 
 ## Random generator
 
-mulberry32 on a uint32 state, initial state = `seed`. One draw:
+The seed is the entire 256-bit derivation mix. For draw counter `c`, starting at zero:
 
 ```
-s = (state + 0x6D2B79F5) mod 2^32            // the new state
-t = imul32(s ^ (s >>> 15), s | 1)
-t = t ^ (t + imul32(t ^ (t >>> 7), t | 61))  // + and imul32 wrap to 32 bits
-out = (t ^ (t >>> 14)) as uint32
+block = keccak256(abi.encode(keccak256("PEPE_RUN_COURSE_PRF_V2"), seed, uint256(c)))
+u = uint32(bytes4(block)) // first four bytes, big-endian
 ```
 
-`drawInt(out, n) = floor(out * n / 2^32)`, computed exactly (n < 2^21).
+The full key is used every time; only the output used for obstacle selection is truncated.
+`rngNext(seed,c)` returns `[u,c+1]`. `rngState` is now a nonsecret draw counter, starting at 0.
+Each obstacle uses two counters, first for kind, then gap. Private paid seed derivation is
+specified in `docs/protocol.md`; the seed must not reach the browser during live play.
+
+`drawInt(u, n) = floor(u * n / 2^32)`, computed exactly (n < 2^21).
+The old mulberry32 implementation is preserved byte-for-byte in `game/legacy/engine-v1.mjs`
+for explicit archive verification only.
 
 ## Course generation (spawnObstacle)
 
-Generator state: `rngState`, `nextSpawnMm` (starts at 30000), `nextObstacleId` (starts at 1).
+Generator state: full `seed`, `rngState` (draw counter), `nextSpawnMm` (starts at 30000), `nextObstacleId` (starts at 1).
 Each spawn:
 
 1. `x = nextSpawnMm`, `level = levelAt(x)`.
@@ -158,19 +168,29 @@ vyQ8, airborne, ducking, alive, livesLeft, prevButtons, jumpBuffer, jumps, saved
 deathTick, killedBy, rngState, nextSpawnMm, nextObstacleId, obstacles`
 
 with each obstacle's keys in order `id, kind, xPx, widthPx, bottomPx, heightPx, xMm, worldMm,
-gapTicks`. `deserializeState` rejects another rules version or missing keys.
+gapTicks`. `deserializeState` validates exact keys, booleans, integer ranges, seed encoding,
+geometry, obstacle order/positions, counters and Royal/terminal consistency. A checkpoint is
+at most 16 KiB / 16 obstacles. Structural validity is not proof of reachability:
+`verifyCheckpoint(trustedSeed,trustedRoyal,inputs,checkpoint)` replays from initial state and
+compares the entire canonical state. Independent verification must use this boundary.
 `hashState(state)` = FNV-1a 64 (offset 0xcbf29ce484222325, prime 0x100000001b3) over the
-ASCII bytes of that string, printed as 16 lowercase hex digits.
+ASCII bytes of that string, printed as 16 lowercase hex digits. This is a debug/fixture hash,
+not cryptographic proof. The live witness uses Keccak-256 of the full canonical state.
 
 ## Inputs
 
 A run's inputs are one mask per tick from tick 0. Text form: comma-separated
 `mask:count` runs, mask `0..3`, count a positive decimal with no leading zero
-(`encodeInputs` / `decodeInputs`), e.g. `0:120,1:20,0:30,2:15`.
+(`encodeInputs` / `decodeInputs`), e.g. `0:120,1:20,0:30,2:15`. Adjacent identical
+masks, whitespace, leading zeroes and malformed masks are rejected. There are at most
+432,000 ticks (2 hours) / 1,727,999 text bytes, checked before allocation. Caller limits
+may only be lower. All replay masks are validated before simulation, including trailing
+masks after death. Verification rejects trailing inputs and starts from trusted tick zero.
 
 ## Fixtures and checks
 
-* `game/fixtures/replays.json`: seven headless replays (idle death, Royal double
+* `game/fixtures/replays.json`: eight current-version headless replays (including a full-width paid seed).
+  `game/fixtures/replays-v1.json` preserves the original seven headless replays (idle death, Royal double
   collision, autopilot runs to 600 m and 1200 m, Royal autopilot, pseudo-random masks,
   hold-duck). Each lists seed, royal flag, inputs, the final state summary and hash,
   and a state hash every 600 ticks — an independent implementation must reproduce
@@ -180,3 +200,7 @@ A run's inputs are one mask per tick from tick 0. Text form: comma-separated
   static course rules over 1500 seeds × 3 km, and a reference autopilot
   (`game/test/support/autopilot.mjs`) that survives 2.4 km on 200 seeds without Royal,
   through the speed cap.
+
+* `node game/check.mjs` is the bounded rules target check: game/protocol regression and security
+  tests, explicit archive migration, manifest/import closure, witness ordering, isolated signers,
+  and executable Solidity vectors and signature fuzzing. It never regenerates fixtures.

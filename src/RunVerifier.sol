@@ -40,9 +40,13 @@ contract RunVerifier {
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
     bytes32 private constant NAME_HASH = keccak256("RunVerifier");
-    bytes32 private constant VERSION_HASH = keccak256("2");
+    bytes32 private constant VERSION_HASH = keccak256("3");
+    string public constant RULES_VERSION = "peperun-physics/2";
+    bytes32 public constant RULES_HASH = 0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338;
+    uint256 public constant SEED_DERIVATION_VERSION = 2;
     bytes32 public constant SEED_COMMIT_TAG = keccak256("PEPE_RUN_SEED_COMMIT_V1");
-    bytes32 public constant SEED_DERIVE_TAG = keccak256("PEPE_RUN_SEED_DERIVE_V1");
+    bytes32 public constant SEED_DERIVE_TAG = keccak256("PEPE_RUN_SEED_DERIVE_V2");
+    bytes32 public constant COURSE_PRF_TAG = keccak256("PEPE_RUN_COURSE_PRF_V2");
     uint256 private constant HALF_CURVE_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
 
     error InvalidRoles();
@@ -98,11 +102,23 @@ contract RunVerifier {
         return keccak256(abi.encode(SEED_COMMIT_TAG, block.chainid, msg.sender, wallet, nonce, seedSecret));
     }
 
-    /// @notice Engine seed: low 32 bits of the tagged mix of entry, secret and the finalized hash of block entryBlock+2.
-    function deriveSeed(uint256 entryId, bytes32 seedSecret, bytes32 seedBlockHash) external view returns (uint32) {
+    /// @notice Rules v2 engine seed: ALL 256 bits of the tagged mix. Never cast this to uint32.
+    /// @dev The caller must independently enforce commitment opening, entryBlock+2 and finalized canonical-chain evidence.
+    function deriveSeed(uint256 entryId, bytes32 seedSecret, bytes32 seedBlockHash) external view returns (bytes32) {
+        return keccak256(abi.encode(SEED_DERIVE_TAG, block.chainid, msg.sender, entryId, seedSecret, seedBlockHash));
+    }
+
+    /// @notice Archive-only v1 derivation, explicitly named; v3 signatures never use this course.
+    function deriveSeedLegacyV1(uint256 entryId, bytes32 seedSecret, bytes32 seedBlockHash) external view returns (uint32) {
         return uint32(
-            uint256(keccak256(abi.encode(SEED_DERIVE_TAG, block.chainid, msg.sender, entryId, seedSecret, seedBlockHash)))
+            uint256(keccak256(abi.encode(keccak256("PEPE_RUN_SEED_DERIVE_V1"), block.chainid, msg.sender, entryId, seedSecret, seedBlockHash)))
         );
+    }
+
+    /// @notice Synchronous keyed course PRF, for cross-language verification. The seed is private during play.
+    /// @dev Engine draw = uint32(bytes4(courseBlock(seed,counter))); two draws per obstacle, counters start at zero.
+    function courseBlock(bytes32 seed, uint256 counter) external pure returns (bytes32) {
+        return keccak256(abi.encode(COURSE_PRF_TAG, seed, counter));
     }
 
     function _digest(bytes32 structHash) private view returns (bytes32) {

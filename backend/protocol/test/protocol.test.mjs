@@ -21,13 +21,18 @@ test('legacy v1 Admission digest reproduces the pre-v2 Solidity vector', () => {
     [P.keccakText(vectors.legacyV1.admissionType), vectorAdmission().wallet, 1, 5, 42, 9, 2000000000]));
   assert.equal(P.keccak256('0x1901' + P.domainSeparator(d).slice(2) + sh.slice(2)), vectors.legacyV1.admissionDigest);
 });
-test('v2 EIP-712 vectors match vectors.json and test/RunVerifier.t.sol', () => {
+test('v3 EIP-712 vectors match vectors.json and test/RunVerifier.t.sol', () => {
   const d = { ledger: VECTOR_LEDGER };
   const got = {
     admissionType: P.ADMISSION_TYPE, scoreType: P.SCORE_TYPE, domainSeparator: P.domainSeparator(d),
     admissionDigest: P.admissionDigest(d, vectorAdmission()), scoreDigest: P.scoreDigest(d, vectorScore()),
   };
-  assert.deepEqual(got, vectors.v2);
+  assert.deepEqual(got, vectors.v3);
+  const old = { ledger: VECTOR_LEDGER, version: '2' };
+  assert.equal(P.domainSeparator(old), vectors.v2.domainSeparator);
+  assert.equal(P.admissionDigest(old, vectorAdmission()), vectors.v2.admissionDigest);
+  assert.equal(P.scoreDigest(old, vectorScore()), vectors.v2.scoreDigest);
+  assert.notEqual(got.domainSeparator, vectors.v2.domainSeparator);
   for (const k of ['domainSeparator', 'admissionDigest', 'scoreDigest']) assert.ok(sol.includes(got[k]), `${k} missing from Solidity test`);
   assert.ok(readFileSync(new URL('src/RunVerifier.sol', root), 'utf8').includes(P.ADMISSION_TYPE));
   // chain and ledger binding
@@ -44,15 +49,17 @@ test('seed commitment and derivation vectors; finality, block offset and commitm
   const { seed, mix } = P.deriveSeed(s);
   assert.deepEqual({ seed, mix }, { seed: vectors.seed.seed, mix: vectors.seed.mix });
   assert.ok(sol.includes(vectors.seed.seedCommitment.slice(2)) && sol.includes(String(vectors.seed.seed)));
-  assert.ok(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 32);
-  createRun(seed); // accepted by the engine as uint32
+  assert.match(seed, /^0x[0-9a-f]{64}$/);
+  assert.equal(seed, mix);
+  createRun(seed);
+  assert.deepEqual(P.deriveSeedLegacyV1(s), { seed: vectors.legacySeedV1.seed, mix: vectors.legacySeedV1.mix });
   assert.throws(() => P.deriveSeed({ ...s, finalized: false }), code('SEED_BLOCK_NOT_FINAL'));
   assert.throws(() => P.deriveSeed({ ...s, seedBlockNumber: 101 }), code('WRONG_SEED_BLOCK'));
   assert.throws(() => P.deriveSeed({ ...s, seedSecret: '0x' + '11'.repeat(32) }), code('COMMITMENT_MISMATCH'));
   const ev = P.buildSeedEvidence(s);
   assert.equal(ev.sessionId, P.sessionIdOf(3));
   assert.ok(P.verifySeedEvidence(ev));
-  assert.throws(() => P.verifySeedEvidence({ ...ev, seed: ev.seed ^ 1 }), code('SEED_EVIDENCE_MISMATCH'));
+  assert.throws(() => P.verifySeedEvidence({ ...ev, seed: '0x' + '11'.repeat(32) }), code('SEED_EVIDENCE_MISMATCH'));
   const browser = P.redactForBrowser({ ...ev, tick: 5 });
   assert.ok(P.assertRedacted(browser));
   assert.throws(() => P.assertRedacted({ nested: ev }), code('UNREDACTED'));
@@ -63,15 +70,17 @@ test('sessionId = bytes32(entryId)', () => {
 });
 test('rulesHash binds engine bytes and rules version', () => {
   const engineSha256 = P.sha256Hex(readFileSync(new URL('game/engine.mjs', root)));
-  const h = P.rulesHash({ rulesVersion: RULES_VERSION, engineSha256 });
+  const h = P.rulesHash({ ...P.RULES_DESCRIPTOR, rulesVersion: RULES_VERSION, engineSha256 });
   assert.match(h, /^0x[0-9a-f]{64}$/);
-  assert.notEqual(P.rulesHash({ rulesVersion: RULES_VERSION + 'x', engineSha256 }), h);
+  assert.equal(h, P.RULES_HASH);
+  assert.throws(() => P.rulesHash({ ...P.RULES_DESCRIPTOR, rulesVersion: RULES_VERSION + 'x', engineSha256 }), code('INVALID_RULES'));
 });
 test('events -> held masks reproduce engine variable-height jumping', () => {
   const run = (masks) => { let s = createRun(1); let peak = 0; for (const m of masks) { s = stepRun(s, m); peak = Math.max(peak, s.heightPx); } return { s, peak }; };
   const short = P.eventsToMasks([{ seq: 1, tick: 10, action: 'jump_start' }, { seq: 2, tick: 13, action: 'jump_end' }], 120);
   const full = P.eventsToMasks([{ seq: 1, tick: 10, action: 'jump_start' }, { seq: 2, tick: 60, action: 'jump_end' }], 120);
-  const tap = P.eventsToMasks([{ seq: 1, tick: 10, action: 'jump' }], 120); // legacy one-tick tap
+  const tap = P.eventsToMasksLegacyV1([{ seq: 1, tick: 10, action: 'jump' }], 120); // explicitly legacy
+  assert.throws(() => P.eventsToMasks([{ seq: 1, tick: 10, action: 'jump' }], 120));
   assert.deepEqual([...short.slice(9, 14)], [0, 1, 1, 1, 0]);
   assert.deepEqual([...tap.slice(9, 12)], [0, 1, 0]);
   const a = run(short).peak, b = run(full).peak, c = run(tap).peak;
@@ -112,14 +121,17 @@ test('schemas validate examples and reject extras', () => {
   assert.ok(P.validate(P.SCHEMAS.admissionResponse, { ledger: VECTOR_LEDGER, chainId: 1, admission: adm, digest: P.admissionDigest(d, vectorAdmission()), signature: sig }));
   assert.throws(() => P.validate(P.SCHEMAS.admissionResponse, { ledger: VECTOR_LEDGER, chainId: 1, admission: { ...adm, extra: 1 }, digest: P.keccakText(''), signature: sig }), code('SCHEMA'));
   assert.ok(P.validate(P.SCHEMAS.error, { error: { code: 'ENTRY_CLOSED', message: 'entries close 19:30 UTC' } }));
-  assert.ok(P.validate(P.SCHEMAS.inputBatchRequest, { sessionId: P.sessionIdOf(3), generation: 1, events: P.masksToEvents([0, 1, 1, 0]) }));
+  assert.ok(P.validate(P.SCHEMAS.inputBatchRequest, { sessionId: P.sessionIdOf(3), token: 'test-connection', events: [{ seq: 1, action: 'jump_start', clientTick: 1 }] }));
 });
 test('signer adapters: shape checks, distinct score signers', async () => {
   const sig = '0x' + '1'.repeat(64) + '2'.repeat(64) + '1c';
-  const a = P.createSignerAdapter({ role: 'score-authority', address: '0x' + 'a'.repeat(40), signDigest: async () => sig });
-  const r = P.createSignerAdapter({ role: 'replay-verifier', address: '0x' + 'b'.repeat(40), signDigest: async () => sig });
-  const out = await P.signScore(a, r, { ledger: VECTOR_LEDGER }, vectorScore());
-  assert.equal(out.digest, vectors.v2.scoreDigest);
-  await assert.rejects(P.signScore(a, a, { ledger: VECTOR_LEDGER }, vectorScore()), code('INVALID_ROLES'));
+  const a = P.createScoreAuthorityAdapter({ address: '0x' + 'a'.repeat(40), signDigest: async () => sig, claimScore: async x => x });
+  const r = P.createReplayVerifierAdapter({ address: '0x' + 'b'.repeat(40), signDigest: async () => sig, claimScore: async x => x });
+  const terminal = { terminalRoot: P.keccakText('unit-test terminal') };
+  const ah = await P.signScoreAuthority(a, { ledger: VECTOR_LEDGER }, vectorScore(), terminal);
+  const rh = await P.signReplayScore(r, { ledger: VECTOR_LEDGER }, vectorScore(), terminal);
+  const out = P.combineScoreAttestations(ah, rh, { authority: a.address, replayVerifier: r.address });
+  assert.equal(out.digest, vectors.v3.scoreDigest);
+  await assert.rejects(P.signScore(a, r, { ledger: VECTOR_LEDGER }, vectorScore()), code('COMBINED_SCORE_AUTHORITY'));
   assert.throws(() => P.checkSignatureShape('0x' + '1'.repeat(64) + 'f'.repeat(64) + '1b'), code('INVALID_SIGNATURE'));
 });

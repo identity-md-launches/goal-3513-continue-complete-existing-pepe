@@ -1,18 +1,21 @@
-// Canonical hashing and ABI encoding for the PEPE RUN paid-session protocol (version 2).
+// Canonical hashing and ABI encoding for the PEPE RUN paid-session protocol (version 3).
 // Only audited vendored primitives are used: keccak256 from @noble/hashes 1.8.0 (vendor/),
 // sha256 from node:crypto. No custom cryptography lives here, only encoding.
 import { createHash } from 'node:crypto';
 import { keccak_256 } from './vendor/noble-hashes-1.8.0/sha3.js';
-import { canonicalJSON } from '../store/index.mjs';
+import { canonicalJSON } from './canonical.mjs';
+import { RULES_VERSION } from '../../game/engine.mjs';
+import { SEED_DERIVATION_VERSION, SEED_ENCODING } from '../../game/course-rng.mjs';
 
 export { canonicalJSON };
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 export const CHAIN_ID = 1;
 export const EIP712_NAME = 'RunVerifier';
-export const EIP712_VERSION = '2';
+export const EIP712_VERSION = '3';
 export const SEED_COMMIT_TAG = 'PEPE_RUN_SEED_COMMIT_V1';
-export const SEED_DERIVE_TAG = 'PEPE_RUN_SEED_DERIVE_V1';
-export const RULES_TAG = 'PEPE_RUN_RULES_V1';
+export const SEED_DERIVE_TAG = 'PEPE_RUN_SEED_DERIVE_V2';
+export const RULES_TAG = 'PEPE_RUN_RULES_V2';
+export { SEED_DERIVATION_VERSION, SEED_ENCODING, RULES_VERSION };
 export const SEED_BLOCK_OFFSET = 2;
 
 export class ProtocolError extends Error {
@@ -95,10 +98,15 @@ export const scoreDigest = (domain, s) => digest(domainSeparator(domain), scoreS
 export const sessionIdOf = (entryId) => '0x' + uint(entryId).toString(16).padStart(64, '0');
 export function entryIdOf(sessionId) { if (!isHex(sessionId, 32)) fail('INVALID_SESSION_ID'); return BigInt(sessionId).toString(); }
 
-/** rulesHash = keccak256(canonicalJSON({domain, rulesVersion, engineSha256})). */
-export function rulesHash({ rulesVersion, engineSha256 }) {
-  if (typeof rulesVersion !== 'string' || !isHex(engineSha256, 32)) fail('INVALID_RULES');
-  return keccakText(canonicalJSON({ domain: RULES_TAG, rulesVersion, engineSha256: engineSha256.toLowerCase() }));
+/** V2 binds the engine AND its imported deterministic dependencies. See game/rules-manifest.json. */
+export function rulesHash({ rulesVersion, engineSha256, dependencies }) {
+  if (rulesVersion !== RULES_VERSION || !isHex(engineSha256, 32) || !dependencies || Object.getPrototypeOf(dependencies) !== Object.prototype || !Object.keys(dependencies).length) fail('INVALID_RULES');
+  for (const [path, hash] of Object.entries(dependencies)) if (path.length > 256 || !isHex(hash, 32) || hash !== hash.toLowerCase()) fail('INVALID_RULES');
+  return keccakText(canonicalJSON({ domain: RULES_TAG, rulesVersion, seedDerivationVersion: SEED_DERIVATION_VERSION, seedEncoding: SEED_ENCODING, engineSha256: engineSha256.toLowerCase(), dependencies }));
+}
+export function legacyRulesHashV1({ rulesVersion, engineSha256 }) {
+  if (rulesVersion !== 'peperun-physics/1' || !isHex(engineSha256, 32)) fail('INVALID_RULES');
+  return keccakText(canonicalJSON({ domain: 'PEPE_RUN_RULES_V1', rulesVersion, engineSha256: engineSha256.toLowerCase() }));
 }
 /** termsHash / policyHash = keccak256 of the exact published document bytes. */
 export const documentHash = (bytes) => keccak256(typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes);
@@ -110,18 +118,25 @@ export function seedCommitment({ chainId = CHAIN_ID, ledger, wallet, nonce, seed
     [keccakText(SEED_COMMIT_TAG), chainId, ledger, wallet, nonce, seedSecret]));
 }
 /**
- * Engine seed: low 32 bits of keccak256(abi.encode(tag, chainId, ledger, entryId, seedSecret,
+ * Engine seed: ALL 256 bits of keccak256(abi.encode(tag, chainId, ledger, entryId, seedSecret,
  * blockHash(entryBlock + 2))), read only after that block is finalized. Exactly one seed per entry: no reselection.
  */
 export function deriveSeed(ev) {
+  return deriveSeedWithTag(ev, SEED_DERIVE_TAG, false);
+}
+/** Archive only; never selected implicitly by the input seed's type. */
+export function deriveSeedLegacyV1(ev) {
+  return deriveSeedWithTag(ev, 'PEPE_RUN_SEED_DERIVE_V1', true);
+}
+function deriveSeedWithTag(ev, tag, legacy) {
   const { chainId = CHAIN_ID, ledger, wallet, nonce, entryId, entryBlock, seedSecret, seedBlockNumber, seedBlockHash, seedCommitment: commitment, finalized } = ev;
   if (finalized !== true) fail('SEED_BLOCK_NOT_FINAL');
   if (uint(seedBlockNumber) !== uint(entryBlock) + BigInt(SEED_BLOCK_OFFSET)) fail('WRONG_SEED_BLOCK');
   if (!isHex(seedBlockHash, 32) || /^0x0{64}$/.test(seedBlockHash)) fail('INVALID_BLOCK_HASH');
   if (seedCommitment({ chainId, ledger, wallet, nonce, seedSecret }) !== commitment?.toLowerCase()) fail('COMMITMENT_MISMATCH');
   const mix = keccak256(abiEncode(['bytes32', 'uint256', 'address', 'uint256', 'bytes32', 'bytes32'],
-    [keccakText(SEED_DERIVE_TAG), chainId, ledger, entryId, seedSecret, seedBlockHash]));
-  const seed = Number(BigInt(mix) & 0xffffffffn);
+    [keccakText(tag), chainId, ledger, entryId, seedSecret, seedBlockHash]));
+  const seed = legacy ? Number(BigInt(mix) & 0xffffffffn) : mix;
   return { seed, mix };
 }
 export const MAX_UINT256 = MAX256;

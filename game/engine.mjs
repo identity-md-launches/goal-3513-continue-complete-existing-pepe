@@ -1,18 +1,23 @@
-// PEPE RUN deterministic simulation — rules version "peperun-physics/1".
+// PEPE RUN deterministic simulation — rules version "peperun-physics/2".
 //
 // One module is shared by free practice (browser), the authoritative game
-// server and the independent replay verifier. It has no imports and uses only
+// server and the independent replay verifier. Physics uses only
 // integer arithmetic (every value stays far below 2^53), so any conforming
 // implementation that follows game/ENGINE.md reproduces the same states bit
 // for bit.
 //
-//   createRun(seed, royal = false) -> state      seed: uint32
+//   createRun(seed, royal = false) -> state      seed: bytes32 hex (uint32 for practice)
 //   stepRun(state, buttons)        -> next state  buttons: 0..3 (1 jump, 2 duck)
 //
 // One stepRun call is exactly one tick of 1/60 s. stepRun never mutates its
 // input; it returns a fresh state object.
 
-export const RULES_VERSION = 'peperun-physics/1';
+import { assertCourseSeed, courseDraw, practiceSeed } from './course-rng.mjs';
+import { MAX_RUN_TICKS, MAX_CHECKPOINT_BYTES, MAX_OBSTACLES, validateInputs, parseBoundedJSON } from './replay-codec.mjs';
+export { courseDraw, courseBlockHex, practiceSeed, SEED_DERIVATION_VERSION, SEED_ENCODING } from './course-rng.mjs';
+export { encodeInputs, decodeInputs, MAX_RUN_TICKS, MAX_REPLAY_BYTES, MAX_CHECKPOINT_BYTES, MAX_OBSTACLES } from './replay-codec.mjs';
+
+export const RULES_VERSION = 'peperun-physics/2';
 export const TICK_RATE = 60; // ticks per second
 export const MM_PER_PX = 20; // 1 px of world space is 20 mm
 export const SUBPX = 256; // vertical sub-pixel units per px (Q8)
@@ -69,24 +74,23 @@ export const KIND_WEIGHTS = Object.freeze([
 ]);
 
 const UINT32 = 4294967296;
-
-function assertSeed(seed) {
-  if (!Number.isInteger(seed) || seed < 0 || seed >= UINT32) {
-    throw new RangeError('seed must be an integer in [0, 2^32)');
-  }
+const engineStates = new WeakSet();
+function sealState(state) {
+  for (const ob of state.obstacles) Object.freeze(ob);
+  Object.freeze(state.obstacles); Object.freeze(state); engineStates.add(state);
+  return state;
 }
+
+const normalizeSeed = seed => typeof seed === 'number' ? practiceSeed(seed) : assertCourseSeed(seed);
 
 function floorDiv(a, b) {
   return Math.floor(a / b);
 }
 
-/** mulberry32 step. Returns [uint32 output, next uint32 state]. */
-export function rngNext(rngState) {
-  const s = (rngState + 0x6d2b79f5) >>> 0;
-  let t = s;
-  t = Math.imul(t ^ (t >>> 15), t | 1);
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-  return [(t ^ (t >>> 14)) >>> 0, s];
+/** PRF draw and next counter; rngState is a counter in v2, NEVER a secret key. */
+export function rngNext(seed, counter) {
+  if (!Number.isSafeInteger(counter) || counter < 0 || counter >= MAX_RUN_TICKS * 2) throw new RangeError('invalid draw counter');
+  return [courseDraw(seed, counter), counter + 1];
 }
 
 /** Uniform integer in [0, n) from one uint32 draw: floor(u * n / 2^32). n < 2^21. */
@@ -141,7 +145,7 @@ function spawnObstacle(gen) {
   const xMm = gen.nextSpawnMm;
   const level = levelAt(xMm);
   let draw;
-  [draw, gen.rngState] = rngNext(gen.rngState);
+  [draw, gen.rngState] = rngNext(gen.seed, gen.rngState);
   const roll = drawInt(draw, 100);
   const weights = KIND_WEIGHTS[level];
   let k = 0;
@@ -152,7 +156,7 @@ function spawnObstacle(gen) {
   }
   const kind = KIND_CODES[k];
   const g = OBSTACLE_KINDS[kind];
-  [draw, gen.rngState] = rngNext(gen.rngState);
+  [draw, gen.rngState] = rngNext(gen.seed, gen.rngState);
   const gapTicks = MIN_GAP_TICKS[level] + drawInt(draw, EXTRA_GAP_TICKS[level] + 1);
   const endMm = xMm + g.widthPx * MM_PER_PX;
   // Conservative speed: the fastest the player can be while crossing this gap.
@@ -174,8 +178,9 @@ function spawnObstacle(gen) {
 
 /** Course without a player: every obstacle with leading edge before untilMm. */
 export function generateCourse(seed, untilMm) {
-  assertSeed(seed);
-  const gen = { rngState: seed >>> 0, nextSpawnMm: FIRST_OBSTACLE_MM, nextObstacleId: 1 };
+  seed = normalizeSeed(seed);
+  if (!Number.isSafeInteger(untilMm) || untilMm < 0 || untilMm > MAX_RUN_TICKS * 300 + SPAWN_AHEAD_MM) throw new RangeError('course distance out of bounds');
+  const gen = { seed, rngState: 0, nextSpawnMm: FIRST_OBSTACLE_MM, nextObstacleId: 1 };
   const out = [];
   while (gen.nextSpawnMm < untilMm) out.push(spawnObstacle(gen));
   return out;
@@ -204,11 +209,11 @@ function fillCourse(gen, obstacles, distanceMm) {
 
 /** A fresh run. royal = one automatic save from the first lethal contact. */
 export function createRun(seed, royal = false) {
-  assertSeed(seed);
+  seed = normalizeSeed(seed);
   if (typeof royal !== 'boolean') throw new TypeError('royal must be a boolean');
   const state = {
     rulesVersion: RULES_VERSION,
-    seed: seed >>> 0,
+    seed,
     royal,
     tick: 0,
     distanceMm: 0,
@@ -227,21 +232,32 @@ export function createRun(seed, royal = false) {
     savedAtTick: -1,
     deathTick: -1,
     killedBy: 0,
-    rngState: seed >>> 0,
+    rngState: 0,
     nextSpawnMm: FIRST_OBSTACLE_MM,
     nextObstacleId: 1,
     obstacles: [],
   };
   fillCourse(state, state.obstacles, 0);
-  return state;
+  return sealState(state);
+}
+
+/** Paid entry point: rejects low-entropy numeric practice seeds. */
+export function createPaidRun(seed, royal = false) {
+  assertCourseSeed(seed);
+  return createRun(seed, royal);
 }
 
 /** Advance exactly one tick (1/60 s). buttons is the held mask: 1 jump, 2 duck. */
 export function stepRun(state, buttons) {
-  if (!Number.isInteger(buttons) || buttons < 0 || buttons > 3) {
+  if (!Number.isInteger(buttons) || buttons < 0 || buttons > 3 || Object.is(buttons, -0)) {
     throw new RangeError('buttons must be an integer mask 0..3');
   }
+  // Frozen states produced here need no repeated structural scan. External objects never bypass validation.
+  if (!engineStates.has(state)) validateState(state);
+  if (state?.rulesVersion !== RULES_VERSION) throw new Error('unsupported rules version');
+  if (!Number.isSafeInteger(state.tick) || state.tick < 0 || state.tick > MAX_RUN_TICKS) throw new RangeError('tick out of bounds');
   if (!state.alive) return state; // terminal
+  if (state.tick === MAX_RUN_TICKS) throw new RangeError('run tick limit reached');
 
   // 1. Input edges.
   const jumpHeld = (buttons & BUTTON_JUMP) !== 0;
@@ -282,6 +298,7 @@ export function stepRun(state, buttons) {
 
   // 4. Course: re-position, spawn ahead, drop obstacles far behind.
   const gen = {
+    seed: state.seed,
     rngState: state.rngState,
     nextSpawnMm: state.nextSpawnMm,
     nextObstacleId: state.nextObstacleId,
@@ -316,7 +333,7 @@ export function stepRun(state, buttons) {
     }
   }
 
-  return {
+  return sealState({
     rulesVersion: RULES_VERSION,
     seed: state.seed,
     royal: state.royal,
@@ -341,7 +358,7 @@ export function stepRun(state, buttons) {
     nextSpawnMm: gen.nextSpawnMm,
     nextObstacleId: gen.nextObstacleId,
     obstacles,
-  };
+  });
 }
 
 /** Score: whole metres run. */
@@ -383,20 +400,9 @@ export function serializeState(state) {
 }
 
 export function deserializeState(json) {
-  const raw = JSON.parse(json);
-  if (raw.rulesVersion !== RULES_VERSION) throw new Error(`unsupported rules version ${raw.rulesVersion}`);
-  for (const k of STATE_KEYS) if (!(k in raw)) throw new Error(`missing state key ${k}`);
-  const state = {};
-  for (const k of STATE_KEYS) state[k] = raw[k];
-  state.obstacles = raw.obstacles.map((ob) => {
-    const o = {};
-    for (const k of OBSTACLE_KEYS) {
-      if (!(k in ob)) throw new Error(`missing obstacle key ${k}`);
-      o[k] = ob[k];
-    }
-    return o;
-  });
-  return state;
+  const raw = parseBoundedJSON(json, MAX_CHECKPOINT_BYTES);
+  validateState(raw);
+  return sealState(raw);
 }
 
 /** FNV-1a 64 over the canonical serialization (ASCII), as 16 lowercase hex digits. */
@@ -412,46 +418,12 @@ export function hashState(state) {
 
 // ---------------------------------------------------------------- inputs & replay
 
-/** Run-length encode masks as "mask:count,mask:count". */
-export function encodeInputs(masks) {
-  const runs = [];
-  let i = 0;
-  while (i < masks.length) {
-    const m = masks[i];
-    let j = i + 1;
-    while (j < masks.length && masks[j] === m) j++;
-    runs.push(`${m}:${j - i}`);
-    i = j;
-  }
-  return runs.join(',');
-}
-
-export function decodeInputs(text, maxTicks = 60 * 60 * 60 * 6) {
-  if (text === '') return new Uint8Array(0);
-  const runs = text.split(',');
-  let total = 0;
-  const parsed = runs.map((r) => {
-    const m = /^([0-3]):([1-9][0-9]{0,8})$/.exec(r);
-    if (!m) throw new Error(`bad input run "${r}"`);
-    const count = Number(m[2]);
-    total += count;
-    if (total > maxTicks) throw new Error('input longer than maxTicks');
-    return [Number(m[1]), count];
-  });
-  const out = new Uint8Array(total);
-  let p = 0;
-  for (const [mask, count] of parsed) {
-    out.fill(mask, p, p + count);
-    p += count;
-  }
-  return out;
-}
-
 /**
  * Replay inputs from a fresh run. Stops at death; trailingInputs counts masks
  * supplied after the death tick (a valid submission has none).
  */
 export function replay(seed, royal, inputs) {
+  validateInputs(inputs);
   let state = createRun(seed, royal);
   let i = 0;
   for (; i < inputs.length; i++) {
@@ -459,4 +431,76 @@ export function replay(seed, royal, inputs) {
     state = stepRun(state, inputs[i]);
   }
   return { state, ticks: state.tick, trailingInputs: inputs.length - i };
+}
+
+/** Never start verification from a supplied checkpoint. Rebuild from the trusted seed and tick zero. */
+export function verifyCheckpoint(seed, royal, inputs, checkpoint) {
+  const supplied = typeof checkpoint === 'string' ? deserializeState(checkpoint) : validateState(checkpoint);
+  const result = replay(seed, royal, inputs);
+  if (result.trailingInputs || serializeState(result.state) !== serializeState(supplied)) throw new Error('checkpoint replay mismatch');
+  return result.state;
+}
+
+/** Structural validation is necessary for loading; ONLY verifyCheckpoint proves reachability. */
+export function validateState(s) {
+  const bad = key => { throw new RangeError(`invalid checkpoint ${key}`); };
+  const keys = (v, expected) => {
+    if (!v || Object.getPrototypeOf(v) !== Object.prototype) bad('object');
+    const actual = Reflect.ownKeys(v);
+    if (actual.length !== expected.length || actual.some(k => !expected.includes(k))) bad('keys');
+    for (const k of expected) if (!Object.hasOwn(v, k) || !('value' in Object.getOwnPropertyDescriptor(v, k))) bad(k);
+  };
+  const int = (v, min, max, key) => { if (!Number.isSafeInteger(v) || Object.is(v, -0) || v < min || v > max) bad(key); };
+  keys(s, STATE_KEYS);
+  for (const key of STATE_KEYS) {
+    if (!['rulesVersion', 'seed', 'royal', 'airborne', 'ducking', 'alive', 'obstacles'].includes(key)) {
+      if (!Number.isSafeInteger(s[key]) || Object.is(s[key], -0)) bad(key);
+    }
+  }
+  if (s.rulesVersion !== RULES_VERSION) bad('rulesVersion');
+  assertCourseSeed(s.seed);
+  for (const k of ['royal', 'airborne', 'ducking', 'alive']) if (typeof s[k] !== 'boolean') bad(k);
+  int(s.tick, 0, MAX_RUN_TICKS, 'tick');
+  int(s.distanceMm, Math.floor(s.tick * BASE_SPEED_MM_S / TICK_RATE), s.tick * 300, 'distanceMm');
+  int(s.distanceRem, 0, 59, 'distanceRem');
+  if (s.speedMmPerSec !== speedAt(s.distanceMm)) bad('speedMmPerSec');
+  int(s.yQ8, 0, 25790, 'yQ8');
+  int(s.vyQ8, -6000, JUMP_VY_Q8, 'vyQ8');
+  if (s.heightPx !== Math.floor(s.yQ8 / SUBPX) || s.airborne !== (s.yQ8 > 0)) bad('height/airborne');
+  if (!s.airborne && s.vyQ8 !== 0) bad('ground velocity');
+  int(s.prevButtons, 0, 3, 'prevButtons');
+  if (s.ducking !== (!s.airborne && !!(s.prevButtons & BUTTON_DUCK))) bad('ducking');
+  int(s.jumpBuffer, 0, JUMP_BUFFER_TICKS + 1, 'jumpBuffer');
+  if (!(s.prevButtons & BUTTON_JUMP) && s.jumpBuffer !== 0) bad('jumpBuffer');
+  int(s.jumps, 0, s.tick, 'jumps');
+  int(s.livesLeft, 0, s.royal ? 1 : 0, 'livesLeft');
+  int(s.savedAtTick, -1, s.tick, 'savedAtTick');
+  if (s.savedAtTick === 0 || (!s.royal && s.savedAtTick !== -1) || (s.royal && (s.livesLeft === 1) !== (s.savedAtTick === -1))) bad('royal');
+  int(s.deathTick, -1, s.tick, 'deathTick');
+  int(s.nextObstacleId, 1, MAX_RUN_TICKS, 'nextObstacleId');
+  int(s.killedBy, 0, s.nextObstacleId - 1, 'killedBy');
+  if (s.alive ? (s.deathTick !== -1 || s.killedBy !== 0) : (s.tick === 0 || s.deathTick !== s.tick || s.killedBy === 0 || s.livesLeft !== 0)) bad('terminal');
+  int(s.rngState, 0, MAX_RUN_TICKS * 2, 'rngState');
+  if (s.rngState !== (s.nextObstacleId - 1) * 2) bad('rngState');
+  int(s.nextSpawnMm, FIRST_OBSTACLE_MM, MAX_RUN_TICKS * 300 + SPAWN_AHEAD_MM + 40000, 'nextSpawnMm');
+  if (s.nextSpawnMm < s.distanceMm + SPAWN_AHEAD_MM || s.nextSpawnMm > Math.max(FIRST_OBSTACLE_MM, s.distanceMm + SPAWN_AHEAD_MM + 40000)) bad('spawn cursor');
+  if (!Array.isArray(s.obstacles) || s.obstacles.length > MAX_OBSTACLES) bad('obstacles');
+  let previousId = 0, previousEnd = 0;
+  for (const ob of s.obstacles) {
+    keys(ob, OBSTACLE_KEYS);
+    for (const key of OBSTACLE_KEYS) if (key !== 'kind' && (!Number.isSafeInteger(ob[key]) || Object.is(ob[key], -0))) bad(key);
+    int(ob.id, previousId + 1, s.nextObstacleId - 1, 'obstacle id');
+    if (!KIND_CODES.includes(ob.kind)) bad('kind');
+    const g = OBSTACLE_KINDS[ob.kind];
+    for (const k of ['widthPx', 'heightPx', 'bottomPx']) if (ob[k] !== g[k]) bad(k);
+    int(ob.worldMm, Math.max(FIRST_OBSTACLE_MM, previousEnd), s.nextSpawnMm - 1, 'worldMm');
+    if (ob.xMm !== ob.worldMm - s.distanceMm || ob.xPx !== Math.floor(ob.xMm / MM_PER_PX)) bad('obstacle position');
+    if (ob.xMm >= SPAWN_AHEAD_MM || ob.xMm + ob.widthPx * MM_PER_PX < -(PLAYER_WIDTH_MM + DESPAWN_BEHIND_MM)) bad('obstacle window');
+    const l = levelAt(ob.worldMm);
+    int(ob.gapTicks, MIN_GAP_TICKS[l], MIN_GAP_TICKS[l] + EXTRA_GAP_TICKS[l], 'gapTicks');
+    previousId = ob.id; previousEnd = ob.worldMm + ob.widthPx * MM_PER_PX;
+  }
+  if (!s.alive && !s.obstacles.some(ob => ob.id === s.killedBy && overlapsPlayer(ob, s.heightPx, s.ducking))) bad('death collision');
+  if (s.tick === 0 && serializeState(s) !== serializeState(createRun(s.seed, s.royal))) bad('initial state');
+  return s;
 }
