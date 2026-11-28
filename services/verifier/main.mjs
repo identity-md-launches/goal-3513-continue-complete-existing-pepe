@@ -16,12 +16,13 @@ export function buildRole(role, { env = process.env, fetchImpl, readFile } = {})
   mkdirSync(c.dataDir, { recursive: true });
   const peer = (p) => createPeerClient({ ...p, selfId: c.selfId, ...(fetchImpl ? { fetchImpl } : {}) });
   const chain = chainFromConfig({ ...c, arcade: c.ledger }, { fetchImpl });
-  const runtime = createRuntimeEvidenceClient(peer(c.runtime));
+  const domain = { chainId: c.chainId, ledger: c.ledger };
+  const runtime = createRuntimeEvidenceClient(peer(c.runtime), { domain });
   const signDigest = createRemoteSigner(peer(c.signer), c.signer.keyId);
   const reservations = new ScoreReservationStore(join(c.dataDir, `${role}-reservations.sqlite`), { role, domainSeparator: domainSeparator({ chainId: c.chainId, ledger: c.ledger }) });
   let witness = null, witnessSource;
   if (role === 'replay-verifier') { witness = new LiveWitness(join(c.dataDir, 'witness.sqlite')); witnessSource = witness; }
-  else witnessSource = createWitnessRecordClient(peer(c.replayVerifier));
+  else witnessSource = createWitnessRecordClient(peer(c.replayVerifier), { domain });
   const service = new AttestationService({ role, address: c.signer.address, signDigest, reservations, evidenceDbPath: join(c.dataDir, `${role}-evidence.sqlite`),
     runtime, witness: witnessSource, chain, config: { chainId: c.chainId, ledger: c.ledger },
     ...(role === 'score-authority' ? { peerEvidence: createPublicClient({ baseUrl: c.replayVerifier.baseUrl, fetchImpl }), replayVerifierAddress: c.replayVerifier.address } : {}) });

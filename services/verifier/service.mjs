@@ -7,6 +7,7 @@ import { recoverAddress } from '../../backend/admission/secp256k1.mjs';
 import { verifyTerminal, INCOMPLETE_CODES } from './replay.mjs';
 import { canonicalJSON, fail, isHex, lower, assertRedacted } from './util.mjs';
 import { createPeerHandler } from './transport.mjs';
+import { createEvidencePager, TRANSPORT_CODES } from './evidence-pages.mjs';
 
 export const PUBLIC_STATUSES = Object.freeze(['verified', 'incomplete', 'withheld', 'rejected', 'unknown']);
 const WITHHELD = ['SESSION_NOT_LIVE', 'TERMINAL_UNSEALED', 'WITNESS_UNSEALED'];
@@ -86,7 +87,7 @@ export class AttestationService {
       if (this.#role === 'score-authority') await this.#peerCheck(v);
     } catch (e) {
       const code = e.code ?? 'INTERNAL';
-      const status = WITHHELD.includes(code) ? 'withheld' : INCOMPLETE_CODES.includes(code) || code.startsWith('PEER_INCOMPLETE') ? 'incomplete' : 'rejected';
+      const status = WITHHELD.includes(code) ? 'withheld' : INCOMPLETE_CODES.includes(code) || TRANSPORT_CODES.includes(code) || code.startsWith('PEER_INCOMPLETE') ? 'incomplete' : 'rejected';
       const prior = this.publicEvidence(sessionId);
       if (prior.status === 'verified') return prior;
       return this.#publish(sessionId, { sessionId, role: this.#role, status, reason: code });
@@ -108,27 +109,36 @@ export class AttestationService {
   }
 
   /** Public + peer routes. Witness routes are attached only by the replay-verifier entry point. */
-  handler({ selfId, peers = {}, witness, runtimePeers = [], scoreAuthorityPeers = [] }) {
+  handler({ selfId, peers = {}, witness, runtimePeers = [], scoreAuthorityPeers = [], pager = {}, clock }) {
     const routes = [
       { method: 'GET', path: /^\/v1\/evidence\/(0x[0-9a-f]{64})$/, peers: 'public', run: ({ params }) => this.publicEvidence(params[0]) },
       { method: 'GET', path: /^\/v1\/health$/, peers: 'public', run: () => ({ ok: true, role: this.#role, signer: this.#address }) },
     ];
-    if (witness) routes.push(...witnessRoutes(witness, runtimePeers, scoreAuthorityPeers));
-    return createPeerHandler({ selfId, peers, routes });
+    if (witness) routes.push(...witnessRoutes(witness, runtimePeers, scoreAuthorityPeers, pager));
+    return createPeerHandler({ selfId, peers, routes, ...(clock ? { clock } : {}) });
   }
 }
 
-export function witnessRoutes(witness, runtimePeers, recordPeers) {
+/** Pager over sealed witness records only: a live (unsealed) record never leaves the witness. */
+export function createWitnessPager(witness, options = {}) {
+  return createEvidencePager({ kind: 'witness', keyOf: id => id, ...options, load: async id => {
+    const r = await witness.record(id);
+    if (!r) { const e = new Error('NOT_FOUND'); e.code = 'NOT_FOUND'; throw e; }
+    if (!r.terminalRoot) { const e = new Error('WITNESS_UNSEALED'); e.code = 'WITNESS_UNSEALED'; throw e; } // inputs stay private while live
+    return r;
+  } });
+}
+
+export function witnessRoutes(witness, runtimePeers, recordPeers, pagerOptions = {}) {
+  const pager = pagerOptions.pager ?? createWitnessPager(witness, pagerOptions);
   return [
     { method: 'GET', path: /^\/v1\/witness\/health$/, peers: runtimePeers, run: async () => ({ ok: await witness.health() }) },
     { method: 'POST', path: /^\/v1\/witness\/open$/, peers: runtimePeers, run: ({ body }) => witness.open(body) },
     { method: 'POST', path: /^\/v1\/witness\/append$/, peers: runtimePeers, run: ({ body }) => witness.append(body) },
     { method: 'POST', path: /^\/v1\/witness\/seal$/, peers: runtimePeers, run: ({ body }) => witness.seal(body) },
-    { method: 'GET', path: /^\/v1\/witness\/sessions\/(0x[0-9a-f]{64})$/, peers: recordPeers, run: ({ params }) => {
-      const r = witness.record(params[0]);
-      if (!r) { const e = new Error('NOT_FOUND'); e.code = 'NOT_FOUND'; throw e; }
-      if (!r.terminalRoot) { const e = new Error('WITNESS_UNSEALED'); e.code = 'WITNESS_UNSEALED'; throw e; } // inputs stay private while live
-      return r;
-    } },
+    // Sealed record transfer: an immutable manifest, then hash-committed bounded pages bound to its root.
+    { method: 'GET', path: /^\/v1\/witness\/sessions\/(0x[0-9a-f]{64})\/manifest$/, peers: recordPeers, run: ({ params, peer }) => pager.manifest(params[0], { peer }) },
+    { method: 'GET', path: /^\/v1\/witness\/sessions\/(0x[0-9a-f]{64})\/pages\/(0x[0-9a-f]{64})\/(0|[1-9][0-9]{0,3})$/, peers: recordPeers,
+      run: ({ params, peer }) => pager.page(params[0], params[1], Number(params[2]), { peer }) },
   ];
 }

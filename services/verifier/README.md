@@ -151,3 +151,9 @@ recomputations at about 20k links/s took about 15 s. The replay digest took unde
 - **Runtime integration.** The runtime must also call `witness.open` at session start for the strong anchor.
 - **Paid play** stays unavailable until these inputs exist and the security, infrastructure and legal approvals
   are given.
+
+## Terminal evidence transport
+
+Runtime exports and sealed witness records move between the roles as an immutable manifest plus
+hash-committed pages (`evidence-pages.mjs`). Every response is bounded while it is read. The wire contract,
+measurements and remaining limits are in `docs/evidence-transport/README.md`.

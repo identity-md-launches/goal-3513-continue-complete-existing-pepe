@@ -132,7 +132,8 @@ These use the existing `services/verifier/transport.mjs` HMAC-SHA256 request **a
 | POST `/v1/witness/open` | `runtime` | `witness.open({header})` |
 | POST `/v1/witness/append` | `runtime` | `witness.append(request)` |
 | POST `/v1/witness/seal` | `runtime` | `witness.seal(request)` |
-| GET `/v1/witness/sessions/<sessionId>` | `witness-reader` | `witness.record(sessionId)`, **only after sealing** |
+| GET `/v1/witness/sessions/<sessionId>/manifest` and `/v1/witness/sessions/<sessionId>/pages/<manifestRoot>/<index>` | `witness-reader` | sealed `witness.record(sessionId)` as bounded hash-committed pages, **only after sealing** (docs/evidence-transport/README.md) |
+| GET `/v1/verifier/sessions/<sessionId>/evidence/manifest` and `/v1/verifier/sessions/<sessionId>/evidence/<manifestRoot>/<index>` | `verifier` | terminal `revealForVerifier` export as bounded hash-committed pages (docs/evidence-transport/README.md) |
 
 Terminal page: `{state?,after?:{at,id},limit?}`, with state `finished` (default), `expired` or `invalidated`, integer millisecond cursor `at`, session ID cursor `id` (empty string initially) and limit 1–100. Response is the actual store page array. Evidence response is the full runtime export **only** for the authenticated verifier; the runtime refuses live/unsealed runs. Witness payloads are exactly those in `backend/protocol/witness.mjs`, with strict shape/hash-chain validation before service calls and the same 2,048-byte/16-event ingress caps.
 

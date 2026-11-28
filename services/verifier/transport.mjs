@@ -5,15 +5,49 @@ import { createHmac, createHash, randomBytes, timingSafeEqual } from 'node:crypt
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { canonicalJSON, fail, isHex, unavailable } from './util.mjs';
+import { RawJson, fetchPagedEvidence } from './evidence-pages.mjs';
+
+export { RawJson };
 
 export const MAX_BODY_BYTES = 65536;
 export const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 export const CLOCK_SKEW_MS = 30000;
+export const PUBLIC_RESPONSE_BYTES = 128 * 1024; // public attestation records are < 64 KiB
 const ID = /^[a-z0-9][a-z0-9.-]{0,62}$/;
 const bodyHash = b => createHash('sha256').update(b).digest('hex');
 const mac = (secret, parts) => createHmac('sha256', Buffer.from(secret.slice(2), 'hex')).update(parts.join('\n')).digest('hex');
 const safeEq = (a, b) => typeof a === 'string' && typeof b === 'string' && a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b));
 const checkSecret = s => { if (!isHex(s, 32) || /^0x(.)\1{63}$/.test(s)) fail('CONFIG_INVALID', 'peer secret must be 32 random bytes'); return s.toLowerCase(); };
+
+const statusOf = code => code === 'NOT_FOUND' ? 404 : ['BACKPRESSURE', 'RATE_LIMITED', 'CAPACITY'].includes(code) ? 429 : 409;
+
+/**
+ * Read a fetch Response body with a hard byte ceiling enforced DURING reading (never res.text() first).
+ * A declared content-length above the ceiling is refused before any body byte is read.
+ */
+export async function readBounded(res, maxBytes, signal, onBytes) {
+  const declared = res.headers?.get?.('content-length');
+  if (declared != null && (!/^[0-9]{1,12}$/.test(declared) || Number(declared) > maxBytes)) { try { await res.body?.cancel(); } catch {} fail('RESPONSE_TOO_LARGE', 'declared response too large'); }
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader(), chunks = []; let n = 0;
+  try {
+    for (;;) {
+      if (signal?.aborted) fail('CANCELLED', 'transfer cancelled');
+      const { done, value } = await reader.read();
+      if (done) break;
+      n += value.byteLength;
+      if (n > maxBytes) fail('RESPONSE_TOO_LARGE', 'response exceeded its ceiling while reading');
+      chunks.push(value);
+    }
+  } catch (e) {
+    reader.cancel().catch(() => {});
+    if (e?.code) throw e;
+    fail(signal?.aborted ? 'CANCELLED' : 'UNAVAILABLE', 'transfer interrupted');
+  }
+  if (declared != null && Number(declared) !== n) fail('UNAVAILABLE', 'truncated response');
+  onBytes?.(n);
+  return Buffer.concat(chunks, n);
+}
 
 /** Server side: handler({method,path,headers,body}) -> {status, headers, body}. routes: [{method, path: RegExp, peers: [ids]|'public', run}] */
 export function createPeerHandler({ selfId, peers, routes, clock = Date.now }) {
@@ -21,7 +55,7 @@ export function createPeerHandler({ selfId, peers, routes, clock = Date.now }) {
   const secrets = new Map(Object.entries(peers ?? {}).map(([id, s]) => { if (!ID.test(id) || id === selfId) fail('CONFIG_INVALID', 'peer id'); return [id, checkSecret(s)]; }));
   const seen = new Map(); // nonce -> expiry, bounded by the clock skew window
   const reply = (status, value, peer, nonce) => {
-    const body = JSON.stringify(value), ts = String(clock()), headers = { 'content-type': 'application/json', 'x-peer-id': selfId, 'x-peer-ts': ts };
+    const body = value instanceof RawJson ? value.text : JSON.stringify(value), ts = String(clock()), headers = { 'content-type': 'application/json', 'x-peer-id': selfId, 'x-peer-ts': ts };
     if (peer) headers['x-peer-sig'] = mac(secrets.get(peer), ['response', String(status), ts, nonce, bodyHash(body)]);
     return { status, headers, body };
   };
@@ -45,11 +79,11 @@ export function createPeerHandler({ selfId, peers, routes, clock = Date.now }) {
         const value = await route.run({ peer, params: m.slice(1), body: body ? JSON.parse(body) : null });
         return reply(200, value, peer, nonce);
       } catch (e) {
-        return reply(e.code === 'NOT_FOUND' ? 404 : 409, { error: { code: String(e.code ?? 'INTERNAL').slice(0, 64), message: String(e.code ?? 'request refused').slice(0, 128) } }, peer, nonce);
+        return reply(statusOf(e.code), { error: { code: String(e.code ?? 'INTERNAL').slice(0, 64), message: String(e.code ?? 'request refused').slice(0, 128) } }, peer, nonce);
       }
     }
     try { return reply(200, await route.run({ peer: null, params: route.path.exec(path.split('?')[0]).slice(1), body: null })); }
-    catch (e) { return reply(e.code === 'NOT_FOUND' ? 404 : 409, { error: { code: String(e.code ?? 'INTERNAL').slice(0, 64), message: 'request refused' } }); }
+    catch (e) { return reply(statusOf(e.code), { error: { code: String(e.code ?? 'INTERNAL').slice(0, 64), message: 'request refused' } }); }
   };
 }
 
@@ -78,20 +112,24 @@ export function createPeerClient({ baseUrl, selfId, peerId, secret, fetchImpl = 
   const key = checkSecret(secret), prefix = u.pathname.replace(/\/$/, '');
   return Object.freeze({
     peerId,
-    async request(method, path, value) {
+    async request(method, path, value, { maxBytes = MAX_RESPONSE_BYTES, signal, onBytes } = {}) {
       const body = value === undefined ? '' : canonicalJSON(value, MAX_BODY_BYTES);
+      if (signal?.aborted) fail('CANCELLED', 'request cancelled');
       const ts = String(clock()), nonce = randomBytes(16).toString('hex'), fullPath = prefix + path;
       const headers = { 'content-type': 'application/json', 'x-peer-id': selfId, 'x-peer-ts': ts, 'x-peer-nonce': nonce,
         'x-peer-sig': mac(key, ['request', method, fullPath, ts, nonce, bodyHash(body)]) };
+      const sig = signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs);
       let res;
-      try { res = await fetchImpl(new URL(fullPath, u.origin).toString(), { method, headers, body: body || undefined, signal: AbortSignal.timeout(timeoutMs), redirect: 'error' }); }
-      catch { fail('UNAVAILABLE', `${peerId} unreachable`); }
-      const text = await res.text();
-      if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) fail('UNAVAILABLE', 'response too large');
+      try { res = await fetchImpl(new URL(fullPath, u.origin).toString(), { method, headers, body: body || undefined, signal: sig, redirect: 'error' }); }
+      catch { if (signal?.aborted) fail('CANCELLED', 'request cancelled'); fail('UNAVAILABLE', `${peerId} unreachable`); }
+      const raw = await readBounded(res, Math.min(maxBytes, MAX_RESPONSE_BYTES), sig, onBytes);
+      const text = raw.toString('utf8');
       const get = k => res.headers.get(k);
-      if (get('x-peer-id') !== peerId || !safeEq(get('x-peer-sig'), mac(key, ['response', String(res.status), get('x-peer-ts') ?? '', nonce, bodyHash(text)])))
+      if (get('x-peer-id') !== peerId || !safeEq(get('x-peer-sig'), mac(key, ['response', String(res.status), get('x-peer-ts') ?? '', nonce, bodyHash(raw)]))) {
+        if (res.status === 429 || res.status === 503) fail('BACKPRESSURE', `${peerId} is shedding load`); // unauthenticated: only ever "retry later"
         fail('PEER_UNAUTHENTICATED', `response not authenticated by ${peerId}`);
-      const parsed = JSON.parse(text);
+      }
+      let parsed; try { parsed = JSON.parse(text); } catch { fail('UNAVAILABLE', 'malformed response'); }
       if (res.status !== 200) fail(parsed?.error?.code ?? 'UNAVAILABLE', `${peerId}: ${parsed?.error?.message ?? res.status}`);
       return parsed;
     },
@@ -106,8 +144,8 @@ export function createPublicClient({ baseUrl, fetchImpl = globalThis.fetch, time
   return Object.freeze({ async get(path) {
     let res; try { res = await fetchImpl(new URL(u.pathname.replace(/\/$/, '') + path, u.origin).toString(), { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' }); }
     catch { fail('UNAVAILABLE', 'evidence endpoint unreachable'); }
-    const text = await res.text(); if (Buffer.byteLength(text) > MAX_RESPONSE_BYTES) fail('UNAVAILABLE');
-    return JSON.parse(text);
+    const text = (await readBounded(res, PUBLIC_RESPONSE_BYTES)).toString('utf8');
+    try { return JSON.parse(text); } catch { fail('UNAVAILABLE', 'malformed evidence'); }
   } });
 }
 
@@ -123,15 +161,36 @@ export function createWitnessClient(peer) {
     async seal(request) { return peer.request('POST', '/v1/witness/seal', request); },
   });
 }
-/** Score-authority read of the replay verifier's sealed witness record. */
-export const createWitnessRecordClient = peer => peer && Object.freeze({ async record(id) {
-  try { return await peer.request('GET', `/v1/witness/sessions/${id}`); } catch (e) { if (e.code === 'NOT_FOUND') return null; throw e; }
+export const witnessManifestPath = id => `/v1/witness/sessions/${id}/manifest`;
+export const witnessPagePath = (id, root, i) => `/v1/witness/sessions/${id}/pages/${root}/${i}`;
+export const runtimeManifestPath = id => `/v1/verifier/sessions/${id}/evidence/manifest`;
+export const runtimePagePath = (id, root, i) => `/v1/verifier/sessions/${id}/evidence/${root}/${i}`;
+const SESSION = /^0x[0-9a-f]{64}$/;
+/** Paged-transfer options: { domain:{chainId,ledger}, deadlineMs, clock, concurrency, retries, restarts, sleep, signal }. */
+const pagedOptions = (opts, extra) => {
+  const clock = opts.clock ?? Date.now;
+  return { domain: opts.domain, clock, deadline: clock() + (opts.deadlineMs ?? 600000), concurrency: opts.concurrency ?? 2, retries: opts.retries,
+    restarts: opts.restarts, sleep: opts.sleep, backoffMs: opts.backoffMs, signal: extra?.signal ?? opts.signal, onPage: opts.onPage };
+};
+/** Score-authority read of the replay verifier's sealed witness record, in authenticated bounded pages. */
+export const createWitnessRecordClient = (peer, opts = {}) => peer && Object.freeze({ async record(id, extra) {
+  if (!SESSION.test(id)) fail('INVALID_ARGUMENT');
+  try {
+    const out = await fetchPagedEvidence(peer, { kind: 'witness', sessionId: id, manifestPath: witnessManifestPath(id), pagePath: (r, i) => witnessPagePath(id, r, i), ...pagedOptions(opts, extra) });
+    opts.onTransfer?.(out);
+    return out.document;
+  } catch (e) { if (e.code === 'NOT_FOUND') return null; throw e; }
 } });
-/** Runtime evidence export over the runtime API (path served by services/api); credential is the verifier's runtime credential. */
-export function createRuntimeEvidenceClient(peer) {
+/** Runtime evidence export over the runtime API (paths served by services/api); credential is the verifier's runtime credential. */
+export function createRuntimeEvidenceClient(peer, opts = {}) {
   if (!peer) return null;
   return Object.freeze({
-    async reveal(id) { return peer.request('GET', `/v1/verifier/sessions/${id}/evidence`); },
+    async reveal(id, extra) {
+      if (!SESSION.test(id)) fail('INVALID_ARGUMENT');
+      const out = await fetchPagedEvidence(peer, { kind: 'runtime', sessionId: id, manifestPath: runtimeManifestPath(id), pagePath: (r, i) => runtimePagePath(id, r, i), ...pagedOptions(opts, extra) });
+      opts.onTransfer?.(out);
+      return out.document;
+    },
     async index(page) { return peer.request('POST', '/v1/verifier/terminal', page); },
   });
 }
