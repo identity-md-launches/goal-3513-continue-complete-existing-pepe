@@ -1,0 +1,162 @@
+# PEPE RUN chain indexer and finality adapter
+
+`services/indexer/` indexes the deployed `RunArcade` ledger on Ethereum mainnet (chain 1) and
+feeds finalized facts to `backend/store`, `backend/admission` and `backend/runtime`. It is an ordinary ESM
+module for Node 22.13+ with `node:sqlite`. It has no npm dependencies. It reuses the vendored keccak and
+EIP-712 encoders from `backend/protocol`.
+
+Purchases keep the ledger's 1 / 5 / 10 IMD prices for a game, a permanent skin and a weekly Royal. Each
+one splits 50% to the weekly jackpot, 25% to `0x000000000000000000000000000000000000dEaD` and 25% to the
+developer `0x83027AD9d0D5374335086c539dADD1db983441B0`. The sink transfer takes tokens out of circulation,
+but `totalSupply` does not change. The indexer checks this 50/25/25 split on every `Distributed` log and
+halts if a log breaks it.
+
+## Trust model
+
+- **Two independent providers.** Every fact is read from both configured JSON-RPC providers and must match
+  exactly. This covers the chain ID, the `finalized` head, block headers, `eth_getLogs` pages, receipts,
+  transactions, code and `eth_call`. Any difference throws `RPC_DISAGREEMENT` and nothing advances.
+  The two providers must be on different hosts.
+- **Finalized only.** Logs are read only up to the agreed `finalized` block. A head older than
+  `maxHeadAgeSeconds` (default 1200) gives `FINALITY_STALE`. A head below the stored cursor gives
+  `FINALITY_REGRESSION`.
+- **Deployment checked at start.** `start()` checks the following at the agreed head:
+  - `eth_chainId` is the expected chain.
+  - Code exists at the configured RunArcade and RunVerifier addresses.
+  - `RunArcade.IMD()` is the pinned chain-1 IMD `0xD34a99Bc0f67aE1bbd63C660e6d0b0dd03E263B7`.
+  - `VERIFIER()` is the configured verifier.
+  - `RULES_HASH()` on both contracts is the landed protocol `RULES_HASH`.
+  - `SINK()` and `DEV()` are the constants above.
+  - `deploymentBlock` is the exact RunArcade creation block: code exists there and not one block earlier.
+
+  The database then pins this deployment. Reopening it with different settings fails with `CONFIG_MISMATCH`.
+- **Strict decoding.** `abi.mjs` holds the event and view ABI. `test/abi.test.mjs` rebuilds it from
+  `src/RunArcade.sol` and `src/RunVerifier.sol`. The decoder rejects:
+  - dirty address, bool and uint8/uint64 words
+  - wrong topic counts or data lengths
+  - unpaired sale, `AdmissionConsumed` or `Distributed` logs
+  - wrong prices or splits
+  - reused nonces
+  - Royal flags that disagree with the indexed `RoyalPurchased` logs
+  - scores for unknown entries or above the 129,600 m ceiling
+  - a purchase receipt whose RunArcade logs differ from the page (`MISSED_LOGS`)
+- **Purchase checks.** Each game entry is cross-checked against `entryOf(entryId)` at the agreed finalized
+  block hash, read on both providers with EIP-1898 `requireCanonical`.
+- **Admission digest.** The digest is recomputed from the `purchase(Admission,bytes)` calldata, but only
+  when the transaction calls RunArcade directly and every field matches the event. In any other case the
+  digest stays `null` (unlinked) and is never guessed.
+
+## Persistence (`migrations/001_initial.sql`)
+
+| Table | Contents |
+| --- | --- |
+| `meta` | The deployment pin and the cursor (`cursor_block`, `cursor_hash`). |
+| `blocks` | Hashes and parents of every page boundary and log block. |
+| `logs` | Keyed by `blockHash:logIndex`. A conflicting duplicate is an error and an identical duplicate is ignored. |
+| Projections | `entries`, `admissions`, `skins`, `royals`, `distributions`, `scores`, `settlements`, `donations`. Each row carries its block number and hash. |
+| `outbox` | Durable deliveries with unique idempotency keys: `purchase:<log>`, `admission-use:<log>`, `reorg:<log>` and `settlement:<log>`. |
+| `reorgs` | An audit record of each rollback. |
+
+Each page (at most `pageBlocks` blocks) commits its logs, projections, outbox items and cursor in one SQLite
+transaction. A crash therefore resumes from the last committed page. If a provider rejects a range, or
+returns `maxLogsPerRequest` logs or more, the range is halved instead of being trusted.
+
+## Reorgs and canonical mismatch
+
+The cursor block is checked again before every sync. Each new page's `parentHash` must equal the stored
+cursor hash. `resolveEntry` also checks that the entry's block hash is still canonical.
+
+On a mismatch, the indexer walks the stored hashes back to the newest block that is still canonical. Then it:
+
+1. Deletes every log and projection row above that fork block.
+2. Cancels pending deliveries from that range.
+3. Enqueues `store.markReorg(entryKey, evidence)` for every affected entry.
+4. Resets the cursor to the fork block.
+5. Rebuilds from the new branch.
+
+## Interface (`index.mjs`)
+
+```js
+import { ChainIndexer, configFromEnv, createRuntimeEntryResolver } from './services/indexer/index.mjs';
+const indexer = new ChainIndexer({ config: configFromEnv(), sinks: { store, admission } });
+await indexer.start();          // verify chain + deployment, pin DB
+await indexer.syncOnce();       // -> {head, cursor, pages, logs, caughtUp, reorgs, delivery}
+```
+
+### Sync and finality
+
+- `getFinalizedHead()` is the `finalitySource` for admission. It returns
+  `{status:'agreed', chainId, blockNumber, blockHash, timestamp, observedAt}`. On failure it returns a
+  status of `disagreement`, `unavailable`, `wrong-chain` or `regressed` instead.
+- `sinks.store` is a `SessionStore`. It receives `registerPurchase(p)` with the README fields plus
+  `finality:{tag:'finalized',blockNumber,blockHash}`, along with `markReorg(entryKey, evidence)` and
+  `recordSettledEpoch(epoch, evidence)`.
+- `sinks.admission` is an `AdmissionService`. It receives `recordAdmissionUse({digest, useEvidence})`, where
+  the evidence is canonical JSON of chain, ledger, block hash, transaction hash, log index, action and entry ID.
+- If a sink is missing or a delivery fails, the item stays `pending`. It is retried on the next sync in
+  order for each subject and appears in `status().failingDeliveries`.
+
+### Entry resolution
+
+- `resolveEntry({wallet, entryId})` reads the agreed finalized head again, checks the entry block is still
+  canonical, and calls `entryOf` again at that same block on both providers. It returns `null` if the entry
+  is unknown or belongs to another wallet. Otherwise it returns:
+
+  `{entryKey, entryId, ledger, chainId, wallet, nonce, epoch, royal, skin, scored, rulesHash, seedCommitment, entryBlock, admissionDigest, txHash, logIndex, blockHash, finality}`
+- `seedBlock({wallet, entryId})` returns one of:
+  - `{status:'pending'}` until `entryBlock + 2` is finalized on both providers
+  - `{status:'finalized', seedBlockNumber, seedBlockHash, entry, finality}` once it is
+- `createRuntimeEntryResolver({indexer, admission})` builds the `resolveEntry` that `backend/runtime` expects.
+  It adds `seedSecret` from `admission.openUsedGameSeed({digest})` and checks that the custody admission
+  matches the indexed entry.
+
+### Read models
+
+- `readModels` provides `entry`, `entriesByWallet`, `entriesByEpoch`, `inventory`, `week`, `leaderboard`
+  (distance descending, then lower entry ID), `settlements`, `reorgs` and `status`.
+- Every read returns `{status:'ok'|'stale'|'unavailable', asOf, data}`. Before the first successful sync in a
+  process, `data` is `null`, so an outage never looks like an empty inventory or a zero balance. After a
+  failed sync or `staleAfterMs`, the last indexed data is returned marked `stale`.
+- Pages hold at most 100 rows.
+- `readWeekOnChain(epoch)` reads `weekOf` at the agreed finalized head, for settlement cross-checks.
+
+## Operator settings (no defaults for chain values)
+
+| Variable | Meaning |
+| --- | --- |
+| `PEPERUN_INDEXER_RPC_A_NAME`, `PEPERUN_INDEXER_RPC_A_URL` | First provider's name and HTTPS endpoint. Its key is never logged. |
+| `PEPERUN_INDEXER_RPC_B_NAME`, `PEPERUN_INDEXER_RPC_B_URL` | Second, independent provider on a different host. |
+| `PEPERUN_INDEXER_ARCADE_ADDRESS` | The deployed RunArcade address. |
+| `PEPERUN_INDEXER_VERIFIER_ADDRESS` | The deployed RunVerifier address. |
+| `PEPERUN_INDEXER_DEPLOYMENT_BLOCK` | The exact block in which RunArcade was created. |
+| `PEPERUN_INDEXER_DB` | Path to a durable local SQLite file with WAL support. |
+| `PEPERUN_INDEXER_CHAIN_ID` | Defaults to `1`. Set `11155111` only for a Sepolia rehearsal, which also needs `PEPERUN_INDEXER_IMD_ADDRESS` (the Sepolia test token). |
+| `PEPERUN_INDEXER_PAGE_BLOCKS` | Page size in blocks. Default 2000, at most 10000. |
+| `PEPERUN_INDEXER_MAX_PAGES` | Pages per sync. Default 50. |
+| `PEPERUN_INDEXER_STALE_MS` | Age at which read models become `stale`. Default 60000. |
+| `PEPERUN_INDEXER_MAX_HEAD_AGE_S` | Oldest finalized head accepted, in seconds. Default 1200. |
+
+To run the loop, use `node services/indexer/run.mjs [--once] [--interval-ms=12000]`. The runner has no sinks,
+so in production the composition root should construct `ChainIndexer` with the store and admission services.
+Their `authorize` callbacks should accept `purchase`, `reorg` and `settlement` only from this indexer.
+
+## Open items
+
+- **Deployment values are missing.** The RunArcade and RunVerifier addresses, the deployment block and the
+  two provider endpoints do not exist yet. Without them the indexer refuses to start.
+- **Sepolia rehearsal is limited.** `backend/store`'s `purchaseKey` accepts only chain 1, so on Sepolia the
+  store sink rejects purchases (`WRONG_CHAIN`). Indexing and read models still work.
+- **Admission has no use-revocation API.** If a finalized purchase were ever re-mined in a different block,
+  the new admission use would conflict with the recorded one (`USE_CONFLICT`). It appears in
+  `failingDeliveries` and has to be reconciled manually.
+- **The store blocks re-registration after a reorg.** `markReorg` permanently refuses the same
+  `txHash:logIndex`, so a purchase re-mined at the same position needs operator reconciliation.
+- **No live testing yet.** The indexer has not run against live providers, a mainnet fork or Sepolia.
+
+## Check
+
+Run `node services/indexer/check.mjs`. It runs the ABI-against-Solidity tests, the HTTP JSON-RPC client
+tests, the indexer suite on an in-memory two-provider chain simulator, and an integration test against the
+landed `backend/store` SessionStore. The indexer suite covers duplicate logs, reorgs, missed or truncated
+pages, wrong chain, RPC disagreement, restart, stale finality and the invariants. The check needs no network
+or credentials, and it writes its SQLite files under `test/scratch/indexer/`.
