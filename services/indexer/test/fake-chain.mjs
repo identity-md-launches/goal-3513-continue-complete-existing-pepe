@@ -41,7 +41,7 @@ export class FakeChain {
   // ---------------------------------------------------------------- transactions
   #tx(from, to, input, logs, status = 1) {
     const hash = label(`tx:${this.txCounter++}`);
-    this.pending.push({ hash, from, to, input, logs: logs.map(([name, args]) => ({ address: this.arcade, ...encodeLog(name, args) })), status });
+    this.pending.push({ hash, from, to, input, logs: logs.map(([name, args]) => (name === 'Transfer' ? args : { address: this.arcade, ...encodeLog(name, args) })), status });
     return hash;
   }
   purchase({ wallet, action, sku = 0, epoch, nonce, entryId = 0, royal = false, seedCommitment = label(`seed:${nonce}`), termsHash = label('terms'),
@@ -54,6 +54,9 @@ export class FakeChain {
     const sale = action === 1 ? ['EntryPurchased', { entryId, wallet, epoch, royal, price: p }]
       : action === 2 ? ['SkinPurchased', { wallet, sku, price: p }] : ['RoyalPurchased', { wallet, epoch, price: p }];
     const logs = [sale, ['AdmissionConsumed', { entryId, wallet, epoch, action, sku, nonce, seedCommitment, rulesHash, termsHash, policyHash }],
+      ...[[wallet, this.arcade, p], [this.arcade, SINK, p / 4n], [this.arcade, DEV, p / 4n]].map(([from, to, amount]) =>
+        ['Transfer', { address: this.imd, topics: [keccakText('Transfer(address,address,uint256)'), '0x' + encodeWord('address', from),
+          '0x' + encodeWord('address', to)], data: '0x' + encodeWord('uint256', amount) }]),
       ['Distributed', distribution ?? { epoch, jackpot: p / 2n, burned: p / 4n, developer: p / 4n }], ...extraLogs];
     const hash = this.#tx(wallet, viaContract ? testAddress('relayer') : this.arcade, viaContract ? '0x12345678' : '0x' + input.slice(2), logs);
     return { hash, admission };
@@ -93,6 +96,7 @@ export class FakeChain {
       case SELECTORS.UNIT: return word('uint256', UNIT);
       case SELECTORS.SINK: return word('address', SINK);
       case SELECTORS.DEV: return word('address', DEV);
+      case SELECTORS.lastEntryId: return word('uint256', [...this.#entries(blockNumber).keys()].at(-1) ?? 0n);
       case SELECTORS.entryOf: {
         const e = this.#entries(blockNumber).get(BigInt(decodeWord('uint256', arg)));
         const z = '0x' + '00'.repeat(32);

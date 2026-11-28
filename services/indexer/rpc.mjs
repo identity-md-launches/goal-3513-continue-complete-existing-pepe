@@ -32,15 +32,20 @@ export class JsonRpcClient {
     let res;
     try {
       res = await this.#fetch(this.#url, { method: 'POST', headers: { 'content-type': 'application/json', ...this.#headers },
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }), signal: AbortSignal.timeout(this.#timeoutMs) });
+        redirect: 'error', body: JSON.stringify({ jsonrpc: '2.0', id, method, params }), signal: AbortSignal.timeout(this.#timeoutMs) });
     } catch (e) { fail('RPC_UNAVAILABLE', `${this.name}: ${method} transport ${e?.name === 'TimeoutError' ? 'timeout' : 'failure'}`); }
     if (!res.ok) fail('RPC_UNAVAILABLE', `${this.name}: ${method} HTTP ${res.status}`);
     const declared = Number(res.headers?.get?.('content-length') ?? 0);
     if (declared > this.#maxBytes) fail('RPC_RESPONSE_TOO_LARGE', `${this.name}: ${method}`);
-    const text = await readBounded(res, this.#maxBytes, `${this.name}: ${method}`);
+    let text;
+    try { text = await readBounded(res, this.#maxBytes, `${this.name}: ${method}`); }
+    catch (error) {
+      if (error instanceof RpcError) throw error;
+      fail('RPC_UNAVAILABLE', `${this.name}: ${method} response stream failed`);
+    }
     let body; try { body = JSON.parse(text); } catch { fail('RPC_BAD_RESPONSE', `${this.name}: ${method} invalid JSON`); }
     if (!body || body.jsonrpc !== '2.0' || body.id !== id) fail('RPC_BAD_RESPONSE', `${this.name}: ${method} envelope`);
-    if (body.error) fail('RPC_ERROR', `${this.name}: ${method} error ${Number(body.error.code) || ''}`.trim(), { code: body.error.code, message: String(body.error.message ?? '').slice(0, 200) });
+    if (body.error) fail('RPC_ERROR', `${this.name}: ${method} error ${Number(body.error.code) || ''}`.trim(), { code: Number(body.error.code) || null });
     if (!('result' in body)) fail('RPC_BAD_RESPONSE', `${this.name}: ${method} missing result`);
     return body.result;
   }
@@ -98,11 +103,16 @@ export class ProviderQuorum {
     const n = Math.min(heads[0].number, heads[1].number);
     const at = heads.map(h => h.number === n ? h : null);
     for (let i = 0; i < 2; i++) if (!at[i]) at[i] = normBlock(await this.#providers[i].request('eth_getBlockByNumber', [qty(n), false]));
+    if (at.some(b => b.number !== n)) fail('RPC_BAD_RESPONSE', 'unexpected finalized block number');
     if (!same(at[0], at[1])) fail('RPC_DISAGREEMENT', `finalized block ${n} hash differs between ${this.names.join(' and ')}`);
     return at[0];
   }
-  async blockByNumber(n) { return this.#both('eth_getBlockByNumber', [qty(n), false], normBlock); }
-  async code(address, blockHash) { return this.#both('eth_getCode', [address, { blockHash }], data); }
+  async blockByNumber(n) {
+    const block = await this.#both('eth_getBlockByNumber', [qty(n), false], normBlock);
+    if (block.number !== n) fail('RPC_BAD_RESPONSE', 'unexpected block number');
+    return block;
+  }
+  async code(address, blockHash) { return this.#both('eth_getCode', [address, { blockHash, requireCanonical: true }], data); }
   /** eth_call pinned by EIP-1898 to one canonical block hash on both providers. */
   async call(to, calldata, blockHash) {
     return this.#both('eth_call', [{ to, data: calldata }, { blockHash, requireCanonical: true }], data);
@@ -111,7 +121,7 @@ export class ProviderQuorum {
     return this.#both('eth_getTransactionReceipt', [txHash], (r) => {
       if (!r) fail('RPC_BAD_RESPONSE', 'receipt missing');
       return { transactionHash: hash32(r.transactionHash), blockHash: hash32(r.blockHash), blockNumber: parseQty(r.blockNumber), status: parseQty(r.status),
-        to: r.to ? addr(r.to) : null, logs: (r.logs ?? []).map(normLog).map(l => ({ address: l.address, logIndex: l.logIndex, topics: l.topics, data: l.data })) };
+        to: r.to ? addr(r.to) : null, logs: (Array.isArray(r.logs) ? r.logs : fail('RPC_BAD_RESPONSE', 'receipt logs')).map(normLog) };
     });
   }
   async transaction(txHash) {
@@ -133,7 +143,7 @@ export class ProviderQuorum {
       let raw;
       try { raw = await p.request('eth_getLogs', params); }
       catch (e) {
-        if (e.code === 'RPC_ERROR' && fromBlock < toBlock) return null;
+        if (['RPC_ERROR', 'RPC_RESPONSE_TOO_LARGE'].includes(e.code) && fromBlock < toBlock) return null;
         throw e;
       }
       if (!Array.isArray(raw)) fail('RPC_BAD_RESPONSE', 'logs');

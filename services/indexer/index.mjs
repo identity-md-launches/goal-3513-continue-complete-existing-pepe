@@ -11,7 +11,7 @@ import {
 import { JsonRpcClient, ProviderQuorum, RpcError } from './rpc.mjs';
 import { openIndexerDb, transaction } from './db.mjs';
 import { validateConfig, configFromEnv } from './config.mjs';
-import { admissionDigest, canonicalJSON, SEED_BLOCK_OFFSET } from '../../backend/protocol/hashing.mjs';
+import { admissionDigest, canonicalJSON, seedCommitment, SEED_BLOCK_OFFSET } from '../../backend/protocol/hashing.mjs';
 
 export { JsonRpcClient, ProviderQuorum, RpcError, validateConfig, configFromEnv };
 export * as abi from './abi.mjs';
@@ -26,6 +26,7 @@ export const MAX_SCORE_METERS = 129_600;
 const MAX_REORG_WALK = 10_000;
 const MAX_OUTBOX_BATCH = 500;
 const PAGE_LIMIT = 100;
+const EVENT_TOPICS = new Set(TOPICS);
 
 const lid = (l) => `${l.blockHash}:${l.logIndex}`;
 const entryKeyOf = (chainId, txHash, logIndex) => `${chainId}:${txHash}:${logIndex}`;
@@ -50,7 +51,7 @@ export class ChainIndexer {
    * @param {() => number} [o.clock] milliseconds
    */
   constructor({ config, quorum, sinks = {}, clock = Date.now } = {}) {
-    this.#cfg = Object.isFrozen(config) && config.rulesHash ? config : validateConfig(config);
+    this.#cfg = validateConfig(config);
     this.#q = quorum ?? new ProviderQuorum(this.#cfg.providers.map(p => new JsonRpcClient(p)), { chainId: this.#cfg.chainId });
     this.#sinks = sinks; this.#clock = clock;
     this.#db = openIndexerDb(this.#cfg.databasePath);
@@ -117,8 +118,10 @@ export class ChainIndexer {
 
   // ---------------------------------------------------------------- finality
   async #agreedHead() {
+    await this.#q.verifyChain();
     const head = await this.#q.finalizedHead();
     const ageS = Math.floor(this.#clock() / 1000) - head.timestamp;
+    if (ageS < 0) fail('RPC_BAD_RESPONSE', 'finalized head is in the future');
     if (ageS > this.#cfg.maxHeadAgeSeconds) fail('FINALITY_STALE', `finalized head is ${ageS}s old`);
     return head;
   }
@@ -126,31 +129,41 @@ export class ChainIndexer {
   /** admission finalitySource: corroborated finalized head, or a non-agreed status (never a guess). */
   async getFinalizedHead() {
     try {
-      await this.#q.verifyChain();
       const head = await this.#agreedHead();
       const cur = this.#cursor();
       if (cur && head.number < cur.number) return { status: 'regressed', chainId: this.#cfg.chainId };
+      this.#requireStarted();
+      if ((await this.#q.blockByNumber(cur.number)).hash !== cur.hash) fail('CANONICAL_MISMATCH', 'sync required before issuing admissions');
+      await this.#assertCanonical(head);
       return { status: 'agreed', chainId: this.#cfg.chainId, blockNumber: head.number, blockHash: head.hash, timestamp: head.timestamp, observedAt: Math.floor(this.#clock() / 1000) };
     } catch (e) {
       return { status: e.code === 'RPC_DISAGREEMENT' ? 'disagreement' : e.code === 'WRONG_CHAIN' ? 'wrong-chain' : 'unavailable', chainId: this.#cfg.chainId, reason: e.code ?? 'ERROR' };
     }
   }
 
+  async #assertCanonical(block) {
+    if ((await this.#q.blockByNumber(block.number)).hash !== block.hash) fail('CANONICAL_MISMATCH', 'block changed during read');
+  }
+
   // ---------------------------------------------------------------- sync
   /** Index up to maxPages pages below the agreed finalized head, then deliver the outbox. */
   async syncOnce({ maxPages = this.#cfg.maxPagesPerSync } = {}) {
     this.#requireStarted();
+    if (!Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > this.#cfg.maxPagesPerSync) fail('INVALID_ARGUMENT', 'maxPages');
     return this.#exclusive(async () => {
       try {
         const r = await this.#sync(maxPages);
         this.#lastError = null;
         return r;
-      } catch (e) { this.#lastError = { code: e.code ?? 'ERROR', message: String(e.message).slice(0, 300), at: this.#clock() }; throw e; }
+      } catch (e) {
+        this.#lastError = { code: e.code ?? 'ERROR', message: String(e.message).slice(0, 300), at: this.#clock() };
+        await this.#drain({ reorgOnly: true });
+        throw e;
+      }
     });
   }
 
   async #sync(maxPages) {
-    await this.#q.verifyChain();
     const head = await this.#agreedHead();
     let cur = this.#cursor();
     if (head.number < cur.number) fail('FINALITY_REGRESSION', `agreed finalized ${head.number} is below cursor ${cur.number}`);
@@ -161,27 +174,36 @@ export class ChainIndexer {
     while (cur.number < head.number && pages < maxPages) {
       const from = cur.number + 1;
       let to = Math.min(head.number, cur.number + this.#cfg.pageBlocks);
-      let logs;
+      let logs, end;
       for (;;) {
+        end = await this.#q.blockByNumber(to);
         logs = await this.#q.logs({ address: this.#cfg.arcade, topics: TOPICS, fromBlock: from, toBlock: to });
         if (logs) break;
         to = from + Math.floor((to - from) / 2);
       }
       const first = await this.#q.blockByNumber(from);
-      if (first.parentHash !== cur.hash) { reorgs.push(await this.#rollback(cur.number, cur.hash, first.parentHash)); cur = this.#cursor(); continue; }
-      const blocks = new Map([[from, first]]);
+      if (first.parentHash !== cur.hash) fail('CANONICAL_MISMATCH', 'page no longer extends cursor');
+      if (from === to && first.hash !== end.hash) fail('CANONICAL_MISMATCH', 'page changed during log read');
+      const blocks = new Map([[from, first], [to, end]]);
       const blockAt = async (n) => { if (!blocks.has(n)) blocks.set(n, await this.#q.blockByNumber(n)); return blocks.get(n); };
-      const end = await blockAt(to);
       for (const l of logs) if ((await blockAt(l.blockNumber)).hash !== l.blockHash) fail('RPC_DISAGREEMENT', `log ${lid(l)} is not in the agreed canonical block ${l.blockNumber}`);
       const facts = await this.#gather(logs, head);
+      const lastEntry = decodeSingle('uint256', await this.#q.call(this.#cfg.arcade, encodeCall('lastEntryId'), end.hash));
+      await this.#assertCanonical(end);
+      await this.#assertCanonical(head);
       transaction(this.#db, () => {
+        const stored = this.#cursor();
+        if (stored.number !== cur.number || stored.hash !== cur.hash) fail('CURSOR_CHANGED', 'another writer advanced the index');
         for (const b of blocks.values()) this.#run('INSERT OR REPLACE INTO blocks VALUES (?,?,?,?)', b.number, b.hash, b.parentHash, b.timestamp);
         for (const f of facts) this.#apply(f);
+        const indexed = this.#get('SELECT MAX(entry_id) AS id FROM entries').id ?? 0;
+        if (String(indexed) !== lastEntry) fail('MISSED_LOGS', 'indexed last entry differs from finalized lastEntryId');
         this.#setMeta('cursor_block', to); this.#setMeta('cursor_hash', end.hash);
       });
       cur = { number: to, hash: end.hash }; pages++; logsIndexed += logs.length;
     }
-    const delivery = await this.#drain(head);
+    await this.#assertCanonical(head);
+    const delivery = await this.#drain();
     this.#lastSync = { blockNumber: cur.number, blockHash: cur.hash, head: { number: head.number, hash: head.hash }, observedAt: this.#clock() };
     return { head: { number: head.number, hash: head.hash }, cursor: cur, pages, logs: logsIndexed, caughtUp: cur.number === head.number, reorgs, delivery };
   }
@@ -198,17 +220,20 @@ export class ChainIndexer {
     const facts = [];
     for (const [txHash, items] of byTx) {
       items.sort((a, b) => a.log.logIndex - b.log.logIndex);
+      const { blockHash, blockNumber } = items[0].log;
+      const receipt = await this.#q.receipt(txHash);
+      if (receipt.status !== 1 || receipt.transactionHash !== txHash ||
+          receipt.blockNumber !== blockNumber || receipt.blockHash !== blockHash) {
+        fail('INVARIANT_VIOLATION', `receipt ${txHash} is not successful in the canonical block`);
+      }
+      const inReceipt = receipt.logs.filter(l => l.address === this.#cfg.arcade && EVENT_TOPICS.has(l.topics[0]));
+      const inPage = items.map(i => i.log);
+      if (canonicalJSON(inReceipt, 16 << 20) !== canonicalJSON(inPage, 16 << 20)) fail('MISSED_LOGS', `logs for ${txHash} differ from its receipt`);
       const purchaseTx = items.some(i => i.ev.name === 'AdmissionConsumed');
       let tx = null;
       if (purchaseTx) {
-        const receipt = await this.#q.receipt(txHash);
-        if (receipt.status !== 1 || receipt.blockHash !== items[0].log.blockHash) fail('INVARIANT_VIOLATION', `purchase ${txHash} receipt not successful in canonical block`);
-        const known = new Set(TOPICS);
-        const inReceipt = receipt.logs.filter(l => l.address === this.#cfg.arcade && known.has(l.topics[0])).map(l => l.logIndex);
-        const inPage = items.map(i => i.log.logIndex);
-        if (canonicalJSON(inReceipt) !== canonicalJSON(inPage)) fail('MISSED_LOGS', `logs for ${txHash} differ from its receipt`);
         tx = await this.#q.transaction(txHash);
-        if (tx.blockHash !== items[0].log.blockHash) fail('INVARIANT_VIOLATION', `transaction ${txHash} block mismatch`);
+        if (tx.hash !== txHash || tx.blockHash !== items[0].log.blockHash) fail('INVARIANT_VIOLATION', `transaction ${txHash} block mismatch`);
       }
       const admissions = items.filter(i => i.ev.name === 'AdmissionConsumed').length;
       const calldata = tx && tx.to === this.#cfg.arcade && admissions === 1 ? decodePurchaseCalldata(tx.input) : null;
@@ -232,7 +257,8 @@ export class ChainIndexer {
     const unit = this.#unit, action = Number(a.action);
     const want = { [ACTION.ENTRY]: 'EntryPurchased', [ACTION.SKIN]: 'SkinPurchased', [ACTION.ROYAL]: 'RoyalPurchased' }[action];
     if (!want || sale?.ev.name !== want || sale.log.logIndex !== log.logIndex - 1) fail('INVARIANT_VIOLATION', `AdmissionConsumed ${lid(log)} not paired with ${want ?? 'a sale'}`);
-    if (dist?.ev.name !== 'Distributed' || dist.log.logIndex !== log.logIndex + 1) fail('INVARIANT_VIOLATION', `AdmissionConsumed ${lid(log)} without Distributed`);
+    // IMD Transfer logs can occupy global log indices between these Arcade events.
+    if (dist?.ev.name !== 'Distributed') fail('INVARIANT_VIOLATION', `AdmissionConsumed ${lid(log)} without Distributed`);
     const s = sale.ev.args, d = dist.ev.args;
     const price = BigInt(s.price);
     const expected = unit * ({ 1: 1n, 2: 5n, 3: 10n })[action];
@@ -293,6 +319,8 @@ export class ChainIndexer {
       if (f.action === ACTION.SKIN) this.#run('INSERT INTO skins VALUES (?,?,?,?,?,?,?,?)', lid(f.sale), a.wallet, Number(a.sku), f.saleArgs.price, ...this.#coords(f.sale));
       if (f.action === ACTION.ROYAL) this.#run('INSERT INTO royals VALUES (?,?,?,?,?,?,?,?)', lid(f.sale), a.wallet, a.epoch, f.saleArgs.price, ...this.#coords(f.sale));
       if (f.action === ACTION.ENTRY) {
+        const previous = this.#get('SELECT MAX(entry_id) AS id FROM entries').id ?? 0;
+        if (entrySeq !== previous + 1) fail('MISSED_LOGS', 'entry IDs are not consecutive');
         const key = entryKeyOf(c.chainId, f.sale.transactionHash, f.sale.logIndex);
         const royalLog = this.#get('SELECT id FROM royals WHERE wallet=? AND epoch=?', a.wallet, a.epoch)?.id ?? null;
         if (f.saleArgs.royal !== (royalLog !== null)) fail('INVARIANT_VIOLATION', `entry ${a.entryId} Royal flag disagrees with indexed RoyalPurchased`);
@@ -321,8 +349,17 @@ export class ChainIndexer {
       this.#run('INSERT INTO scores VALUES (?,?,?,?,?,?,?,?,?,?)', lid(l), Number(a.entryId), a.wallet, a.epoch, Number(a.distanceMeters), a.replayHash, ...this.#coords(l));
     } else if (f.kind === 'WeekSettled' || f.kind === 'JackpotRolledOver') {
       const epoch = f.kind === 'WeekSettled' ? a.epoch : a.fromEpoch;
-      const best = this.#get('SELECT entry_id FROM scores WHERE epoch=? ORDER BY distance DESC, entry_id ASC LIMIT 1', epoch);
-      const agrees = f.kind === 'WeekSettled' ? best?.entry_id === Number(a.winnerEntryId) : !best;
+      const best = this.#get('SELECT entry_id, wallet FROM scores WHERE epoch=? ORDER BY distance DESC, entry_id ASC LIMIT 1', epoch);
+      const agrees = f.kind === 'WeekSettled'
+        ? String(best?.entry_id) === a.winnerEntryId && best.wallet === a.winner
+        : !best && BigInt(a.toEpoch) === BigInt(epoch) + 1n;
+      const contributions = this.#all(`
+        SELECT jackpot AS amount FROM distributions WHERE epoch=?
+        UNION ALL SELECT amount FROM donations WHERE epoch=?
+        UNION ALL SELECT amount FROM settlements WHERE to_epoch=?
+      `, epoch, epoch, epoch);
+      const pot = contributions.reduce((sum, row) => sum + BigInt(row.amount), 0n);
+      if (!agrees || pot !== BigInt(a.amount)) fail('SETTLEMENT_MISMATCH', 'finalized settlement differs from indexed winner or full pot');
       this.#run('INSERT INTO settlements VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', lid(l), epoch, f.kind === 'WeekSettled' ? 'won' : 'rolled',
         f.kind === 'WeekSettled' ? Number(a.winnerEntryId) : null, a.winner ?? null, a.toEpoch ?? null, a.amount, +agrees, ...this.#coords(l));
       this.#enqueue(`settlement:${lid(l)}`, 'settlement', `epoch:${epoch}`, { epoch, evidence: {
@@ -336,14 +373,24 @@ export class ChainIndexer {
   // ---------------------------------------------------------------- reorg
   /** Find the newest stored block that is still canonical, delete everything above it, and quarantine. */
   async #rollback(mismatchBlock, storedHash, canonicalHash) {
+    const initial = this.#cursor();
     const stored = this.#all('SELECT number, hash FROM blocks WHERE number < ? ORDER BY number DESC LIMIT ?', mismatchBlock, MAX_REORG_WALK);
     let fork = null;
     for (const b of stored) { if ((await this.#q.blockByNumber(b.number)).hash === b.hash) { fork = b; break; } }
     if (!fork) fail('REORG_TOO_DEEP', `no canonical stored ancestor below ${mismatchBlock}; rebuild the database from the deployment block`);
     const now = this.#clock();
     const affected = transaction(this.#db, () => {
+      const current = this.#cursor();
+      if (current.number !== initial.number || current.hash !== initial.hash) fail('CURSOR_CHANGED', 'another writer advanced the index');
       const above = (t, cols) => this.#all(`SELECT ${cols} FROM ${t} WHERE block_number > ?`, fork.number);
-      const entries = above('entries', 'entry_key, entry_id, block_hash, tx_hash, log_index');
+      const entries = this.#all(`
+        SELECT e.entry_key, e.entry_id, e.block_hash, e.tx_hash, e.log_index, e.block_number,
+               s.block_hash AS seed_hash, s.block_number AS seed_number
+        FROM entries e LEFT JOIN seed_releases s ON s.entry_key=e.entry_key
+        WHERE e.block_number > ? OR (s.block_number > ? AND NOT EXISTS (
+          SELECT 1 FROM outbox WHERE kind='reorg' AND subject=e.entry_key
+        ))
+      `, fork.number, fork.number);
       const out = { entries: entries.map(e => e.entry_key), admissions: above('admissions', 'id').map(r => r.id), scores: above('scores', 'entry_id').map(r => r.entry_id),
         settlements: above('settlements', 'epoch').map(r => r.epoch), logs: above('logs', 'COUNT(*) AS n')[0].n };
       for (const t of ['entries', 'admissions', 'skins', 'royals', 'distributions', 'scores', 'settlements', 'donations', 'logs', 'blocks']) {
@@ -351,8 +398,11 @@ export class ChainIndexer {
       }
       this.#run("UPDATE outbox SET status='cancelled', updated_at=? WHERE status='pending' AND kind<>'reorg' AND block_number > ?", now, fork.number);
       for (const e of entries) {
-        this.#enqueue(`reorg:${e.block_hash}:${e.log_index}`, 'reorg', e.entry_key, { entryKey: e.entry_key, evidence: {
-          reason: 'canonical-mismatch', chainId: this.#cfg.chainId, ledger: this.#cfg.arcade, entryId: String(e.entry_id), orphanedBlockHash: e.block_hash,
+        const purchaseOrphaned = e.block_number > fork.number;
+        const orphanedHash = purchaseOrphaned ? e.block_hash : e.seed_hash;
+        this.#enqueue(`reorg:${orphanedHash}:${e.entry_key}`, 'reorg', e.entry_key, { entryKey: e.entry_key, evidence: {
+          reason: purchaseOrphaned ? 'canonical-mismatch' : 'seed-block-reorg', chainId: this.#cfg.chainId, ledger: this.#cfg.arcade,
+          entryId: String(e.entry_id), orphanedBlockHash: orphanedHash, seedBlockNumber: e.seed_number,
           txHash: e.tx_hash, logIndex: e.log_index, forkBlock: fork.number, mismatchBlock } }, fork.number);
       }
       this.#setMeta('cursor_block', fork.number); this.#setMeta('cursor_hash', fork.hash);
@@ -364,8 +414,10 @@ export class ChainIndexer {
   }
 
   // ---------------------------------------------------------------- delivery
-  async #drain(head) {
-    const items = this.#all("SELECT * FROM outbox WHERE status='pending' ORDER BY seq LIMIT ?", MAX_OUTBOX_BATCH);
+  async #drain({ reorgOnly = false } = {}) {
+    const filter = reorgOnly ? "AND kind='reorg'" : '';
+    const items = this.#all(`SELECT * FROM outbox WHERE status='pending' ${filter}
+      ORDER BY (kind='reorg') DESC, seq LIMIT ?`, MAX_OUTBOX_BATCH);
     const blocked = new Set(); let delivered = 0, failed = 0, waiting = 0;
     for (const it of items) {
       if (blocked.has(it.subject)) { waiting++; continue; }
@@ -373,10 +425,10 @@ export class ChainIndexer {
       const sink = it.kind === 'admission-use' ? this.#sinks.admission : this.#sinks.store;
       if (!sink) { blocked.add(it.subject); waiting++; continue; }
       try {
-        if (it.kind === 'purchase') await sink.registerPurchase({ ...p, finality: { tag: 'finalized', blockNumber: head.number, blockHash: head.hash } });
+        if (it.kind === 'purchase') await sink.registerPurchase({ ...p, finality: this.#eventFinality(p) });
         else if (it.kind === 'admission-use') await sink.recordAdmissionUse(p);
         else if (it.kind === 'reorg') await sink.markReorg(p.entryKey, p.evidence);
-        else if (it.kind === 'settlement') await sink.recordSettledEpoch(p.epoch, { ...p.evidence, finality: { tag: 'finalized', blockNumber: head.number, blockHash: head.hash } });
+        else if (it.kind === 'settlement') await sink.recordSettledEpoch(p.epoch, { ...p.evidence, finality: this.#eventFinality(p.evidence) });
         this.#run("UPDATE outbox SET status='done', attempts=attempts+1, last_error=NULL, updated_at=? WHERE seq=?", this.#clock(), it.seq);
         delivered++;
       } catch (e) {
@@ -387,6 +439,10 @@ export class ChainIndexer {
     return { delivered, failed, waiting };
   }
 
+  #eventFinality(event) {
+    return { tag: 'finalized', blockNumber: event.blockNumber, blockHash: event.blockHash };
+  }
+
   // ---------------------------------------------------------------- runtime / admission reads
   /**
    * Resolve a finalized paid entry. Re-reads entryOf at the agreed finalized block on both providers and
@@ -394,39 +450,94 @@ export class ChainIndexer {
    */
   async resolveEntry({ wallet, entryId }) {
     this.#requireStarted();
-    const w = addrOf(wallet), id = decOf(entryId, 'entryId');
-    return this.#exclusive(async () => {
-      const head = await this.#agreedHead();
-      const row = this.#get('SELECT * FROM entries WHERE entry_id=?', toSafe(id, 'entryId'));
-      if (!row) return null;
-      if (row.block_number > head.number) fail('NOT_FINALIZED', 'entry block above agreed finalized head');
-      const b = await this.#q.blockByNumber(row.block_number);
-      if (b.hash !== row.block_hash) {
-        await this.#rollback(row.block_number, row.block_hash, b.hash);
-        await this.#drain(head);
-        fail('REORGED', `entry ${id} is no longer canonical`);
-      }
-      const e = await this.#entryOf(id, head.hash);
-      if (e.wallet !== row.wallet || e.epoch !== row.epoch || e.royal !== !!row.royal || e.entryBlock !== String(row.block_number)
-        || e.skin !== row.skin || e.seedCommitment !== row.seed_commitment || e.rulesHash !== row.rules_hash) fail('INVARIANT_VIOLATION', `entryOf(${id}) differs from indexed purchase`);
-      if (e.wallet !== w) return null;
-      return Object.freeze({
-        entryKey: row.entry_key, entryId: id, ledger: this.#cfg.arcade, chainId: this.#cfg.chainId, wallet: e.wallet, nonce: row.nonce, epoch: e.epoch,
-        royal: e.royal, skin: e.skin, scored: e.scored, rulesHash: e.rulesHash, seedCommitment: e.seedCommitment, entryBlock: row.block_number,
-        admissionDigest: row.admission_digest, txHash: row.tx_hash, logIndex: row.log_index, blockHash: row.block_hash,
-        finality: Object.freeze({ tag: 'finalized', blockNumber: head.number, blockHash: head.hash }),
-      });
+    return this.#exclusive(async () => this.#resolveEntry(addrOf(wallet), decOf(entryId, 'entryId'), await this.#agreedHead()));
+  }
+
+  async #resolveEntry(w, id, head) {
+    const row = this.#get('SELECT * FROM entries WHERE entry_id=?', toSafe(id, 'entryId'));
+    if (!row) return null;
+    if (row.block_number > head.number) fail('NOT_FINALIZED', 'entry block above agreed finalized head');
+    const b = await this.#q.blockByNumber(row.block_number);
+    if (b.hash !== row.block_hash) {
+      await this.#rollback(row.block_number, row.block_hash, b.hash);
+      await this.#drain({ reorgOnly: true });
+      fail('REORGED', `entry ${id} is no longer canonical`);
+    }
+    const e = await this.#entryOf(id, head.hash);
+    if (e.wallet !== row.wallet || e.epoch !== row.epoch || e.royal !== !!row.royal || e.entryBlock !== String(row.block_number)
+      || e.skin !== row.skin || e.seedCommitment !== row.seed_commitment || e.rulesHash !== row.rules_hash) fail('INVARIANT_VIOLATION', `entryOf(${id}) differs from indexed purchase`);
+    await this.#assertCanonical(head);
+    if (e.wallet !== w) return null;
+    return Object.freeze({
+      entryKey: row.entry_key, entryId: id, ledger: this.#cfg.arcade, chainId: this.#cfg.chainId, wallet: e.wallet, nonce: row.nonce, epoch: e.epoch,
+      royal: e.royal, skin: e.skin, scored: e.scored, rulesHash: e.rulesHash, seedCommitment: e.seedCommitment, entryBlock: row.block_number,
+      admissionDigest: row.admission_digest, txHash: row.tx_hash, logIndex: row.log_index, blockHash: row.block_hash,
+      finality: Object.freeze({ tag: 'finalized', blockNumber: head.number, blockHash: head.hash }),
     });
   }
 
-  /** Seed block (entryBlock + SEED_BLOCK_OFFSET) once both providers agree it is finalized. */
+  /** Runtime chain reader. A null result means the requested block is not finalized yet. */
+  async finalizedBlock(blockNumber) {
+    this.#requireStarted();
+    const n = toSafe(decOf(blockNumber, 'blockNumber'), 'blockNumber');
+    return this.#exclusive(async () => {
+      const head = await this.#agreedHead();
+      if (n > head.number) return null;
+      const cursor = this.#cursor();
+      if (head.number < cursor.number) fail('FINALITY_REGRESSION');
+      const block = await this.#q.blockByNumber(n);
+      await this.#assertCanonical(head);
+      await this.#assertCanonical(cursor);
+      if (this.#get('SELECT 1 FROM seed_releases WHERE block_number=? AND block_hash<>?', n, block.hash)) {
+        fail('REORGED', 'a released seed at this height is no longer canonical');
+      }
+      return { number: n, hash: block.hash, finalized: true };
+    });
+  }
+
+  /** Seed block (entryBlock + SEED_BLOCK_OFFSET) from the same finalized snapshot as the entry. */
   async seedBlock({ wallet, entryId }) {
-    const entry = await this.resolveEntry({ wallet, entryId });
-    if (!entry) return { status: 'unknown' };
-    const n = entry.entryBlock + SEED_BLOCK_OFFSET;
-    if (entry.finality.blockNumber < n) return { status: 'pending', seedBlockNumber: n, finalizedBlockNumber: entry.finality.blockNumber };
-    const b = await this.#q.blockByNumber(n);
-    return { status: 'finalized', entry, seedBlockNumber: n, seedBlockHash: b.hash, finality: entry.finality };
+    this.#requireStarted();
+    return this.#exclusive(async () => {
+      const head = await this.#agreedHead();
+      const entry = await this.#resolveEntry(addrOf(wallet), decOf(entryId, 'entryId'), head);
+      if (!entry) return { status: 'unknown' };
+      const n = entry.entryBlock + SEED_BLOCK_OFFSET;
+      const cursor = this.#cursor();
+      if (head.number < cursor.number) fail('FINALITY_REGRESSION');
+      await this.#assertCanonical(cursor);
+      if (this.#get("SELECT 1 FROM outbox WHERE subject=? AND kind='reorg'", entry.entryKey)) fail('REORGED');
+      if (cursor.number < n) return { status: 'pending', seedBlockNumber: n, finalizedBlockNumber: head.number };
+      const b = await this.#q.blockByNumber(n);
+      await this.#assertCanonical(head);
+      return { status: 'finalized', entry, seedBlockNumber: n, seedBlockHash: b.hash, finality: entry.finality };
+    });
+  }
+
+  /** Called after custody opens, immediately before handing a seed to the trusted runtime. */
+  async confirmSeedRelease({ entry, seedBlockNumber, seedBlockHash }) {
+    return this.#exclusive(async () => {
+      const head = await this.#agreedHead();
+      const cursor = this.#cursor();
+      if (head.number < cursor.number || cursor.number < seedBlockNumber) fail('SEED_NOT_READY');
+      const row = this.#get('SELECT * FROM entries WHERE entry_key=?', entry.entryKey);
+      if (!row || row.block_hash !== entry.blockHash || seedBlockNumber !== row.block_number + SEED_BLOCK_OFFSET ||
+          this.#get("SELECT 1 FROM outbox WHERE subject=? AND kind='reorg'", entry.entryKey)) fail('REORGED');
+      const delivered = (key) => this.#get('SELECT status FROM outbox WHERE key=?', key)?.status === 'done';
+      if (!delivered(`purchase:${row.block_hash}:${row.log_index}`) ||
+          !delivered(`admission-use:${row.block_hash}:${row.admission_log_index}`)) fail('DELIVERY_PENDING');
+      const block = await this.#q.blockByNumber(seedBlockNumber);
+      if (this.#get('SELECT 1 FROM seed_releases WHERE block_number=? AND block_hash<>?', seedBlockNumber, block.hash)) fail('REORGED');
+      if (block.hash !== seedBlockHash) fail('CANONICAL_MISMATCH', 'seed block changed during read');
+      await this.#assertCanonical(head);
+      await this.#assertCanonical(cursor);
+      transaction(this.#db, () => {
+        const prior = this.#get('SELECT block_hash FROM seed_releases WHERE entry_key=?', entry.entryKey);
+        if (prior && prior.block_hash !== block.hash) fail('REORGED');
+        this.#run('INSERT OR IGNORE INTO blocks VALUES (?,?,?,?)', block.number, block.hash, block.parentHash, block.timestamp);
+        this.#run('INSERT OR IGNORE INTO seed_releases VALUES (?,?,?)', entry.entryKey, block.number, block.hash);
+      });
+    });
   }
 
   // ---------------------------------------------------------------- read models
@@ -434,7 +545,7 @@ export class ChainIndexer {
     if (!this.#lastSync) return { status: 'unavailable', asOf: null };
     const age = this.#clock() - this.#lastSync.observedAt;
     const cur = this.#cursor();
-    return { status: age <= this.#cfg.staleAfterMs && !this.#lastError ? 'ok' : 'stale',
+    return { status: age <= this.#cfg.staleAfterMs && !this.#lastError && cur.hash === this.#lastSync.head.hash ? 'ok' : 'stale',
       asOf: { blockNumber: cur.number, blockHash: cur.hash, observedAt: this.#lastSync.observedAt, finalizedHead: this.#lastSync.head } };
   }
   #view(fn) { const f = this.#freshness(); return f.status === 'unavailable' ? { ...f, data: null } : { ...f, data: fn() }; }
@@ -492,6 +603,7 @@ export class ChainIndexer {
     this.#requireStarted();
     const head = await this.#agreedHead();
     const w = decodeWeek(await this.#q.call(this.#cfg.arcade, encodeCall('weekOf', ['uint256'], [decOf(epoch)]), head.hash));
+    await this.#assertCanonical(head);
     return { ...w, finality: { tag: 'finalized', blockNumber: head.number, blockHash: head.hash } };
   }
 
@@ -511,14 +623,20 @@ export class ChainIndexer {
 export function createRuntimeEntryResolver({ indexer, admission }) {
   return {
     async resolveEntry({ wallet, entryId }) {
-      const e = await indexer.resolveEntry({ wallet, entryId });
-      if (!e) return null;
+      const seed = await indexer.seedBlock({ wallet, entryId });
+      if (seed.status === 'unknown') return null;
+      if (seed.status !== 'finalized') throw new IndexerError('SEED_NOT_READY');
+      const e = seed.entry;
       if (!e.admissionDigest) throw new IndexerError('ADMISSION_UNLINKED', 'purchase calldata did not identify the admission digest');
       const { admission: a, seedSecret } = await admission.openUsedGameSeed({ digest: e.admissionDigest });
-      if (String(a.nonce) !== e.nonce || a.wallet.toLowerCase() !== e.wallet || String(a.epoch) !== e.epoch || a.seedCommitment.toLowerCase() !== e.seedCommitment) {
+      if (String(a.nonce) !== e.nonce || a.wallet.toLowerCase() !== e.wallet || String(a.epoch) !== e.epoch || a.rulesHash.toLowerCase() !== e.rulesHash || a.seedCommitment.toLowerCase() !== e.seedCommitment) {
         throw new IndexerError('INVARIANT_VIOLATION', 'custody admission differs from indexed entry');
       }
-      return { ...e, entryBlock: e.entryBlock, seedSecret };
+      if (seedCommitment({ ...e, seedSecret }) !== e.seedCommitment) {
+        throw new IndexerError('INVARIANT_VIOLATION', 'custody secret does not open the finalized commitment');
+      }
+      await indexer.confirmSeedRelease(seed);
+      return { ...e, seedSecret };
     },
   };
 }

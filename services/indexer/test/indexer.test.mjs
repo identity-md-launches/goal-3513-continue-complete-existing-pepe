@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
-import { ChainIndexer, ProviderQuorum, validateConfig } from '../index.mjs';
-import { admissionDigest } from '../../../backend/protocol/hashing.mjs';
+import { ChainIndexer, ProviderQuorum, validateConfig, createRuntimeEntryResolver } from '../index.mjs';
+import { admissionDigest, seedCommitment } from '../../../backend/protocol/hashing.mjs';
 import { RULES_HASH } from '../../../backend/protocol/rules.mjs';
 import { FakeChain, testAddress, label, rpcErr, UNIT } from './fake-chain.mjs';
 
@@ -63,7 +63,7 @@ function scenario(chain) {
   chain.score({ entryId: 2, wallet: bob, epoch: EPOCH, distanceMeters: 1200 });
   chain.donation({ epoch: EPOCH, amount: 3n });
   chain.mine();
-  chain.settle({ epoch: EPOCH, winnerEntryId: 1, winner: alice, amount: (UNIT * 27n) / 2n + 3n });
+  chain.settle({ epoch: EPOCH, winnerEntryId: 1, winner: alice, amount: (UNIT * 17n) / 2n + 3n });
   chain.mine(); chain.mineN(3); chain.finalize();
   return { royal, skin, entry, entry2, entryBlock };
 }
@@ -78,7 +78,7 @@ test('indexes finalized purchases, skins, Royal, scores and settlement; delivers
   const p = [...t.sinks.store.registered.values()].find(x => x.entryId === '1');
   assert.equal(p.wallet, alice); assert.equal(p.nonce, '3'); assert.equal(p.epoch, String(EPOCH)); assert.equal(p.royal, true);
   assert.equal(p.rulesHash, RULES_HASH); assert.equal(p.contract, t.chain.arcade); assert.equal(p.chainId, 1);
-  assert.deepEqual(p.finality, { tag: 'finalized', blockNumber: t.chain.finalized, blockHash: t.chain.blocks[t.chain.finalized].hash });
+  assert.deepEqual(p.finality, { tag: 'finalized', blockNumber: s.entryBlock, blockHash: t.chain.blocks[s.entryBlock].hash });
   assert.equal(p.royalEvidence.royal, true); assert.ok(p.royalEvidence.royalPurchase);
   // admission digest is recomputed from the real purchase calldata, for all three actions
   for (const x of [s.royal, s.skin, s.entry, s.entry2]) assert.ok(t.sinks.admission.uses.has(admissionDigest({ ledger: t.chain.arcade }, x.admission)));
@@ -321,4 +321,88 @@ test('config requires real operator settings and independent providers', () => {
   assert.throws(() => validateConfig({ ...base, chainId: 11155111 }), { code: 'CONFIG_MISSING' });
   assert.equal(validateConfig(base).imd, '0xd34a99bc0f67ae1bbd63c660e6d0b0dd03e263b7');
   assert.equal(validateConfig({ ...base, chainId: 11155111, imd: testAddress('sepolia-token') }).chainId, 11155111);
+});
+
+
+test('runtime waits for finalized seed height and permanently quarantines a released seed across restart', async () => {
+  const t = setup();
+  const seedSecret = label('custody-secret');
+  const commitment = seedCommitment({ ledger: t.chain.arcade, wallet: alice, nonce: 3, seedSecret });
+  t.chain.mine();
+  const purchase = t.chain.purchase({ wallet: alice, action: 1, epoch: EPOCH, nonce: 3, entryId: 1, seedCommitment: commitment });
+  const entryBlock = t.chain.mine().number;
+  t.chain.mineN(3);
+  t.chain.finalize(entryBlock);
+  let opens = 0;
+  const custody = {
+    async openUsedGameSeed({ digest }) {
+      assert.equal(digest, admissionDigest({ ledger: t.chain.arcade }, purchase.admission));
+      opens++;
+      return { admission: purchase.admission, seedSecret };
+    },
+  };
+  const input = { wallet: alice, entryId: 1 };
+  const resolver = createRuntimeEntryResolver({ indexer: t.indexer, admission: custody });
+  await t.indexer.start();
+  await t.indexer.syncOnce();
+  await assert.rejects(resolver.resolveEntry(input), { code: 'SEED_NOT_READY' });
+  assert.equal(opens, 0);
+  assert.equal(await t.indexer.finalizedBlock(BigInt(entryBlock + 2)), null);
+
+  t.chain.finalize();
+  await t.indexer.syncOnce();
+  assert.equal((await resolver.resolveEntry(input)).seedSecret, seedSecret);
+  assert.deepEqual(await t.indexer.finalizedBlock(BigInt(entryBlock + 2)), {
+    number: entryBlock + 2, hash: t.chain.blocks[entryBlock + 2].hash, finalized: true,
+  });
+  t.indexer.close();
+
+  const restart = setup({ chain: t.chain, databasePath: t.databasePath, sinks: t.sinks });
+  await restart.indexer.start();
+  t.chain.fork(entryBlock + 2);
+  assert.equal((await restart.indexer.getFinalizedHead()).status, 'unavailable');
+  const rebuilt = await restart.indexer.syncOnce();
+  assert.equal(rebuilt.reorgs.length, 1);
+  assert.equal(t.sinks.store.reorged.get(`1:${purchase.hash}:0`).reason, 'seed-block-reorg');
+  assert.ok(await restart.indexer.resolveEntry(input), 'the purchase remains canonical');
+  await assert.rejects(restart.indexer.finalizedBlock(entryBlock + 2), { code: 'REORGED' });
+  await assert.rejects(createRuntimeEntryResolver({ indexer: restart.indexer, admission: custody }).resolveEntry(input), { code: 'REORGED' });
+  assert.equal(opens, 1);
+  restart.indexer.close();
+});
+
+test('lastEntryId detects a complete purchase omitted by both providers', async () => {
+  const drop = (method, params, result) => method === 'eth_getLogs' ? [] : result;
+  const t = setup({ tamperA: drop, tamperB: drop });
+  scenario(t.chain);
+  await t.indexer.start();
+  await assert.rejects(t.indexer.syncOnce(), { code: 'MISSED_LOGS' });
+  assert.equal(t.indexer.status().cursor.number, t.chain.deployBlock - 1);
+  assert.deepEqual(t.sinks.calls, []);
+  t.indexer.close();
+});
+
+test('settlement checks the full pot and no-winner rollover even when both providers omit logs', async () => {
+  const chain = new FakeChain();
+  chain.mine();
+  chain.purchase({ wallet: alice, action: 2, sku: 7, epoch: EPOCH, nonce: 1 });
+  chain.mine();
+  const amount = UNIT * 5n / 2n;
+  const first = chain.settle({ epoch: EPOCH, amount });
+  chain.mine();
+  chain.settle({ epoch: EPOCH + 1, amount });
+  chain.mine();
+  chain.finalize();
+  let omit = true;
+  const drop = (method, params, result) => omit && method === 'eth_getLogs'
+    ? result.filter(log => log.transactionHash !== first) : result;
+  const t = setup({ chain, tamperA: drop, tamperB: drop });
+  await t.indexer.start();
+  await assert.rejects(t.indexer.syncOnce(), { code: 'SETTLEMENT_MISMATCH' });
+  assert.deepEqual(t.sinks.calls, []);
+  omit = false;
+  await t.indexer.syncOnce();
+  assert.equal(t.indexer.readModels.week(EPOCH + 1).data.rolledIn, amount.toString());
+  assert.equal(t.indexer.readModels.week(EPOCH + 1).data.settlement.kind, 'rolled');
+  t.indexer.close();
 });

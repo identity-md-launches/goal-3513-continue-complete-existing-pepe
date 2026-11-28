@@ -13,7 +13,10 @@ let stop = false;
 for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => { stop = true; });
 do {
   try { const r = await indexer.syncOnce(); console.log(JSON.stringify({ at: new Date().toISOString(), cursor: r.cursor.number, head: r.head.number, logs: r.logs, reorgs: r.reorgs.length, delivery: r.delivery })); }
-  catch (e) { console.error(JSON.stringify({ at: new Date().toISOString(), error: e.code ?? 'ERROR', message: String(e.message).slice(0, 300) })); }
+  catch (e) {
+    console.error(JSON.stringify({ at: new Date().toISOString(), error: e.code ?? 'ERROR', message: String(e.message).slice(0, 300) }));
+    if (args.has('once')) process.exitCode = 1;
+  }
   if (args.has('once')) break;
   await new Promise(r => setTimeout(r, interval));
 } while (!stop);
