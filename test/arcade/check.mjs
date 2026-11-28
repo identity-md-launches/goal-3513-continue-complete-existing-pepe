@@ -21,7 +21,7 @@ if (!process.env.IMD_FORK_RPC) {
 
 const fork = runForge(['test', '--match-contract', '^RunArcadeForkTest$', '-vv']);
 if (fork.status !== 0) process.exit(fork.status);
-if (/\bskipped\b/i.test(fork.output)) {
+if (/\b[1-9]\d* skipped\b/i.test(fork.output) || /\[SKIP/i.test(fork.output) || !/\b1 passed\b/.test(fork.output)) {
   console.error('FORK: FAILED — a skipped fork is not an accepted fork result.');
   process.exit(1);
 }

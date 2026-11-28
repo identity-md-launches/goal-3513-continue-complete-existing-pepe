@@ -75,6 +75,9 @@ contract RunArcade {
     mapping(address => mapping(uint256 => bool)) public nonceUsed;
     mapping(address => uint256) public skinMask; // bit i set => permanent skin i owned (1..20)
     mapping(address => uint256) public royalEpochPlusOne; // epoch+1 of last Royal purchase (0 = never)
+    /// @notice CR-04: each game-entry seed commitment may be recorded once. Uniqueness is not course
+    ///         secrecy: the course seed is additionally bound to entry ID and the seed block hash.
+    mapping(bytes32 => bool) public seedCommitmentUsed;
 
     // ---------------------------------------------------------------- events
     event AdmissionConsumed(uint256 indexed entryId, address indexed wallet, uint256 indexed epoch, uint8 action, uint256 sku, uint256 nonce, bytes32 seedCommitment, bytes32 rulesHash, bytes32 termsHash, bytes32 policyHash);
@@ -110,6 +113,8 @@ contract RunArcade {
     error ScoreAfterClose();
     error WeekOpen();
     error OutOfOrder();
+    error VerifierIdentity();
+    error SeedCommitmentUsed();
 
     modifier nonReentrant() {
         if (_lock != 1) revert Reentrancy();
@@ -130,6 +135,10 @@ contract RunArcade {
                 || !_validSigner(replayVerifier) || admissionAuthority == scoreAuthority
                 || admissionAuthority == replayVerifier || scoreAuthority == replayVerifier
         ) revert InvalidRoles();
+        // CR-01: accept only the exact RunVerifier runtime compiled with this ledger. A permissive or
+        // lookalike verifier (same ABI/RULES_HASH, different code) would let unsigned admissions and
+        // scores through, so identity is enforced on-chain, not only by frontend pins.
+        if (address(verifier).codehash != keccak256(type(RunVerifier).runtimeCode)) revert VerifierIdentity();
         VERIFIER = verifier;
         RULES_HASH = verifier.RULES_HASH();
         ADMISSION_AUTHORITY = admissionAuthority;
@@ -213,6 +222,8 @@ contract RunArcade {
         uint256 price = priceOf(a.action);
         if (a.action == ACTION_ENTRY) {
             if (!ownsSkin(a.wallet, a.sku)) revert SkinNotOwned();
+            if (seedCommitmentUsed[a.seedCommitment]) revert SeedCommitmentUsed();
+            seedCommitmentUsed[a.seedCommitment] = true;
             entryId = ++lastEntryId;
             bool royal = royalActive(a.wallet);
             _entries[entryId] = Entry({

@@ -105,3 +105,36 @@ IMD_FORK_RPC=https://your-approved-rpc.example forge test --match-contract '^Run
 The fork test verifies pinned IMD runtime and supply, funds a buyer from a historical holder, buys a
 permanent skin, Royal, and an entry, submits both score signatures, and settles the full pot while recording
 ledger, sink, developer, winner, and total-supply balances.
+
+## Verifier trust boundary (repair-e3 / contract-boundary)
+
+- **CR-01, fixed in the contract.** The constructor now requires
+  `address(verifier).codehash == keccak256(type(RunVerifier).runtimeCode)`, so `VerifierIdentity()` stops any
+  permissive or lookalike verifier. `RunVerifier` has no immutables, so its deployed runtime is exactly
+  `type(RunVerifier).runtimeCode` under the repository's compiler settings (solc 0.8.26, optimizer 200,
+  cancun, `bytecode_hash = none`, no CBOR metadata). Changing the compiler settings changes the accepted hash.
+  The two-contract deployment and the five-argument constructor ABI are unchanged. `testCR01PermissiveVerifierWouldAdmitUnsigned`
+  reproduces the impact: with permissive verifier code, an unsigned purchase and an unsigned
+  129,600 m score are accepted. Negative tests reject a permissive verifier with the same `RULES_HASH`, a verifier
+  with other rules, and an `ExtendedVerifier is RunVerifier` lookalike with the same rules but different code.
+  They also reject empty, zero, single-signed and same-key-twice admissions and scores. The check runs on-chain,
+  so the system does not depend only on frontend pins.
+- **CR-04, fixed.** Each game-entry `seedCommitment` can be recorded once (`seedCommitmentUsed`,
+  `SeedCommitmentUsed()`), from any wallet. Skin and Royal purchases do not record a commitment. A rejected
+  reuse rolls back atomically: the test checks the nonce, entry ID, payer balance and allowance, pot,
+  liabilities, sink, developer and supply. A failed token transfer leaves the commitment unused.
+  Uniqueness is not course secrecy. The course seed is also derived from the entry ID and the seed block hash.
+  Secrecy depends on the server keeping the seed secret private until after the entry is mined.
+- **CR-02, fixed in the fixture.** The fork test now uses isolated keys derived from
+  `keccak256("peperun.fork.cr02.*")` labels. It asserts that every signer and buyer address has no code at block
+  26,511,406, and no code is erased or etched.
+- **Fork evidence (this run, public RPC eth.drpc.org).** Block 26,511,406, hash
+  `0x93631a0b503fc9593bc0dc9c9b3482a4f2feada79e9e305bc914e661aed7f7b9` (parent
+  `0xd32edf7a…f325a`, matching the hash logged in the test). Skin 5, Royal 10 and entry 1 IMD were bought.
+  The sink rose by 4 IMD (875.583… → 879.583…), the developer by 4 IMD and the ledger pot by 8 IMD,
+  which was paid in full to the winner at settlement. `totalSupply` stayed 4,215,874.631149 IMD throughout.
+- `check.mjs` used to treat the summary line "0 skipped" as a skip, which failed even a passing fork. It now
+  fails only on a nonzero skip count or `[SKIP]`, and it requires `1 passed`.
+- **Still open:** F-01, F-02 and F-03. Pinning the verifier's identity and making commitments unique do not prove a
+  replay. They do not stop the two score signers from colluding, or a signer from withholding a score. CR-03 and
+  CR-05 economics and payout timing are unchanged. Downstream assembly must regenerate the deployment and browser pins.
