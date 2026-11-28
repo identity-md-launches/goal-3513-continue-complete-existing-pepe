@@ -1,12 +1,13 @@
 // node web/tests/render/check.mjs  — renderer/audio check against the real engine and media metadata.
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import * as R from '../../js/render.mjs';
 import * as A from '../../js/audio.mjs';
-import { snapshot, interpolate, RuntimeViewFeed, PracticeSession } from '../../js/session.mjs';
-import { ControlState } from '../../js/controls.mjs';
+import { snapshot, interpolate, RuntimeViewFeed, PracticeSession, TERMINAL_EFFECT_MS } from '../../js/session.mjs';
+import { bindControls, ControlState } from '../../js/controls.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const j = (p) => JSON.parse(readFileSync(root + p, 'utf8'));
@@ -243,14 +244,16 @@ ok('every emitted event maps to an available cue; death precedes best; mute and 
   // fake audio context
   const started = [];
   class FakeCtx { constructor() { this.state = 'suspended'; this.currentTime = 0; this.destination = {}; } createGain() { return { gain: { value: 1 }, connect(x) { return x; } }; } createBufferSource() { return { connect(x) { return x; }, start: (...a) => started.push(a) }; } async resume() { this.state = 'running'; } suspend() { return Promise.resolve(); } }
-  globalThis.AudioContext = FakeCtx; globalThis.Audio = class { play() { return Promise.resolve(); } pause() {} };
+  globalThis.AudioContext = FakeCtx; globalThis.Audio = class extends EventTarget { play() { return Promise.resolve(); } pause() {} };
   const a = new A.GameAudio('file:///x/web/js/');
   assert.deepEqual(a.cue('jump'), [], 'silent until enabled');
   assert.equal(await a.unlock(), true); assert.equal(a.enabled, false);
   a.enabled = true; a.buffer = {}; a.cues = cues;
   assert.deepEqual(a.cue('best'), ['death', 'best'], 'death is audible, then best');
-  assert.ok(started[1][0] > started[0][0]);
+  assert.equal(Math.round((started[1][0] - started[0][0] - started[0][2]) * 1000), A.BEST_AFTER_DEATH_MS);
   assert.deepEqual(a.onGameEvent('death', { newBest: true }), ['death', 'best']);
+  assert.deepEqual(a.onGameEvent('death', { newBest: false }), [], 'duplicate death is ignored');
+  a.onGameEvent('start');
   assert.deepEqual(a.onGameEvent('death', { newBest: false }), ['death']);
   for (const ev of ['landing', 'revive', 'menu', 'start', 'jump', 'duck', 'milestone', 'countdown', 'resume', 'pause']) assert.equal(a.onGameEvent(ev, {}).length, 1, ev);
   a.setMuted(true); assert.deepEqual(a.cue('jump'), []); a.setMuted(false); assert.deepEqual(a.cue('jump'), ['jump']);
@@ -263,6 +266,198 @@ ok('reduced motion freezes obstacle animation and effects; no network/seed use i
   assert.equal(frames.size, 1);
   const src = readFileSync(root + 'web/js/render.mjs', 'utf8');
   assert.ok(!/\bseed\b/.test(src.replace(/\/\/.*$/gm, '').replace(/\/\*[\s\S]*?\*\//g, '')), 'renderer never touches seeds');
+});
+
+await Promise.all(pending);
+
+ok('terminal presentation animates over a fixed engine snapshot and then settles', () => {
+  const controls = new ControlState();
+  const scores = [];
+  const session = new PracticeSession({
+    engine, controls, seedFn: () => 12345,
+    records: { record: (entry) => { scores.push(entry); return { newBest: true }; } },
+  });
+  session.start(0);
+  for (let i = 1; i <= 4000 && session.phase === 'running'; i++) session.frame(i * 1000 / 60);
+  assert.equal(session.phase, 'dead');
+  const terminal = structuredClone(session.run);
+  const committedView = snapshot(terminal);
+  const feed = new RuntimeViewFeed();
+  feed.push(terminal, session.deadAt);
+  const canvas = fakeCanvas(844, 390);
+  const renderer = new R.Renderer(canvas, sprites, { reducedMotion: false });
+  const fx = meta.characters.effects;
+  assert.equal(TERMINAL_EFFECT_MS, ['hit', 'death'].flatMap((name) => fx.animations[name].frameMs).reduce((a, b) => a + b));
+  const staticDraws = [];
+  for (const [ms, column] of [[0, 0], [80, 1], [200, 2], [450, 3], [750, null], [60_000, null]]) {
+    const now = session.deadAt + ms;
+    assert.equal(session.frame(now), 0);
+    session.tick(now);
+    const { terminalAgeMs, alpha, ...view } = session.view();
+    assert.equal(terminalAgeMs, Math.min(ms, TERMINAL_EFFECT_MS));
+    assert.equal(alpha, 1);
+    assert.deepEqual(view, committedView);
+    feed.push(terminal, now); // retransmitting the terminal frame does not reset the clock
+    assert.deepEqual(feed.view(0.3, now), session.view());
+    canvas.calls.length = 0;
+    renderer.draw(session.view(), { phase: session.phase });
+    const effect = canvas.calls.find((call) => call.img === 'effects');
+    assert.equal(effect?.sx, column === null ? undefined : fx.columns[column].rect.x);
+    const geometry = canvas.calls.filter(({ img }) => img !== 'effects');
+    if (!staticDraws.length) staticDraws.push(...geometry);
+    else assert.deepEqual(geometry, staticDraws);
+  }
+  assert.deepEqual(session.run, terminal);
+  assert.equal(scores.length, 1);
+  assert.equal(scores[0].distanceMm, terminal.distanceMm);
+
+  const reducedCanvas = fakeCanvas(390, 844);
+  new R.Renderer(reducedCanvas, sprites, { reducedMotion: true }).draw(feed.view(1, session.deadAt + 80));
+  assert.ok(!reducedCanvas.calls.some(({ img }) => img === 'effects'));
+  session.start(session.deadAt + 60_001);
+  feed.push(session.run, session.lastNow);
+  assert.equal(session.view().terminalAgeMs, undefined);
+  assert.equal(feed.view(1, session.lastNow).terminalAgeMs, undefined);
+});
+
+ok('focused controls keep native activation and the game retains keyboard and touch input', () => {
+  const target = new EventTarget();
+  const jumpEl = new EventTarget();
+  const duckEl = new EventTarget();
+  jumpEl.setAttribute = duckEl.setAttribute = () => {};
+  const controls = new ControlState();
+  const actions = [];
+  const off = bindControls({ target, jumpEl, duckEl, controls, onAction: (...args) => actions.push(args) });
+  const sound = {};
+  const key = (type, code, interactive = null, props = {}) => {
+    const event = new Event(type, { cancelable: true });
+    Object.assign(event, { code, composedPath: () => [{ closest: (selector) => {
+      assert.match(selector, /button/);
+      return interactive;
+    } }], ...props });
+    target.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  for (const code of ['Space', 'Enter', 'ArrowUp', 'KeyM']) assert.equal(key('keydown', code, sound), false);
+  assert.deepEqual(actions, []);
+  assert.equal(controls.consume(), 0);
+  assert.equal(key('keydown', 'Space'), true);
+  key('keyup', 'Space', sound); // releasing after focus changes clears the gameplay key
+  assert.equal(controls.consume(), 1);
+  assert.equal(controls.consume(), 0);
+  assert.equal(key('keydown', 'Enter', jumpEl), true);
+  key('keyup', 'Enter', jumpEl);
+  assert.equal(controls.consume(), 1);
+  assert.equal(key('keydown', 'Space', duckEl), true);
+  assert.equal(controls.consume(), 2);
+  assert.equal(controls.consume(), 2);
+  key('keyup', 'Space', sound);
+  assert.equal(controls.consume(), 0);
+
+  const pointer = (el, type) => el.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { pointerId: 1 }));
+  pointer(duckEl, 'pointerdown');
+  assert.equal(controls.consume(), 2);
+  pointer(jumpEl, 'pointerdown');
+  pointer(jumpEl, 'pointerup');
+  assert.equal(controls.consume(), 3);
+  assert.equal(controls.consume(), 2);
+  pointer(duckEl, 'pointercancel');
+  assert.equal(controls.consume(), 0);
+  off();
+});
+
+ok('audio scenes reuse tracks across interruptions and ignore obsolete play rejections', async () => {
+  const created = [];
+  class Media extends EventTarget {
+    constructor() { super(); this.currentTime = 0; this.pauses = 0; this.requests = []; created.push(this); }
+    play() { return new Promise((resolve, reject) => this.requests.push({ resolve, reject })); }
+    pause() { this.pauses++; }
+  }
+  const oldAudio = globalThis.Audio;
+  globalThis.Audio = Media;
+  try {
+    const audio = new A.GameAudio('file:///x/web/js/audio.mjs');
+    audio.loadSfx = async () => {};
+    audio.onGameEvent('menu');
+    assert.equal(created.length, 0);
+    await audio.enable();
+    const menu = audio.music;
+    assert.match(menu.src, /menu\.ogg$/);
+    assert.equal(menu.loop, true);
+    audio.onGameEvent('start');
+    const run = audio.music;
+    assert.match(run.src, /run\.ogg$/);
+    assert.equal(menu.pauses, 1);
+    run.currentTime = 0.25;
+    audio.onGameEvent('pause');
+    audio.onGameEvent('pause');
+    audio.onGameEvent('countdown');
+    assert.equal(run.pauses, 1);
+    assert.equal(run.requests.length, 1);
+    audio.onGameEvent('resume');
+    assert.equal(audio.music, run);
+    assert.equal(run.currentTime, 0.25);
+    assert.equal(run.requests.length, 2);
+    run.requests[0].reject(new Error('interrupted by pause'));
+    await Promise.resolve();
+    audio.onGameEvent('resume');
+    assert.equal(run.requests.length, 2);
+    run.requests[1].resolve();
+
+    for (const [mm, file] of [[399999, 'run'], [400000, 'neon-rooftops'], [999999, 'neon-rooftops'], [1000000, 'ruined-observatory']]) {
+      const world = R.worldIdAt(meta.backgrounds, mm);
+      audio.updateWorld(world);
+      audio.updateWorld(world);
+      assert.ok(audio.music.src.endsWith('/' + file + '.ogg'));
+      assert.equal(audio.music.loop, true);
+    }
+    const lateWorld = audio.music;
+    assert.equal(lateWorld.requests.length, 1);
+    audio.onGameEvent('death');
+    const ending = audio.music;
+    assert.match(ending.src, /game-over\.ogg$/);
+    assert.equal(ending.loop, false);
+    audio.onGameEvent('death');
+    assert.equal(ending.requests.length, 1);
+    assert.equal(lateWorld.pauses, 1);
+    audio.setMuted(true);
+    assert.equal(ending.muted, true);
+    audio.onGameEvent('start');
+    assert.equal(audio.music, run);
+    assert.equal(run.muted, true);
+    assert.equal(run.currentTime, 0);
+    audio.disable();
+    audio.onGameEvent('death');
+    assert.equal(ending.requests.length, 1);
+    const enabling = audio.enable();
+    audio.disable();
+    await enabling;
+    assert.equal(ending.requests.length, 2, 'async loading does not play after disable');
+    audio.onGameEvent('menu');
+    await audio.enable();
+    audio.onGameEvent('jackpot');
+    assert.match(audio.music.src, /jackpot\.ogg$/);
+    assert.equal(audio.music.loop, false);
+    audio.music.dispatchEvent(new Event('ended'));
+    assert.equal(audio.music, menu);
+    assert.equal(created.length, 6);
+  } finally {
+    globalThis.Audio = oldAudio;
+  }
+});
+
+ok('existing brand, character, obstacle, background, music and SFX packs resolve locally', () => {
+  for (const rel of [...Object.values(R.MEDIA), ...Object.values(R.MEDIA_META), ...Object.values(A.AUDIO_MEDIA)]) {
+    assert.ok(readFileSync(new URL(rel, new URL('../../js/audio.mjs', import.meta.url))).length > 0, rel);
+  }
+  const paths = Object.values(A.MUSIC_TRACKS).map((key) => A.AUDIO_MEDIA[key].split('/').at(-1));
+  const { tracks } = j('media/music/manifest.json');
+  assert.deepEqual(paths.sort(), tracks.map(({ path }) => path).sort());
+  for (const track of tracks) {
+    const bytes = readFileSync(root + 'media/music/' + track.path);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), track.sha256);
+  }
 });
 
 await Promise.all(pending);

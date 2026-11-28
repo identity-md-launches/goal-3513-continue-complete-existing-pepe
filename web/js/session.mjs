@@ -14,6 +14,14 @@ export const MAX_TICKS_PER_FRAME = 8; // beyond this, slow down rather than tele
 export const RESUME_COUNTDOWN_MS = 3000;
 export const REPLAY_GRACE_MS = 450; // a held jump at death does not instantly restart
 
+// hit (160 ms) + death (580 ms) in the character effects atlas.
+export const TERMINAL_EFFECT_MS = 740;
+
+function terminalAgeMs(nowMs, deadAt) {
+  const elapsed = nowMs - deadAt;
+  return Number.isFinite(elapsed) ? Math.min(TERMINAL_EFFECT_MS, Math.max(0, elapsed)) : 0;
+}
+
 export function randomSeed() {
   const c = globalThis.crypto;
   if (c && c.getRandomValues) {
@@ -54,9 +62,26 @@ export function snapshot(run, { skinId = 0 } = {}) {
 
 /** Feed for a paid runtime: push engine snapshots as they arrive, read an interpolated view. */
 export class RuntimeViewFeed {
-  constructor({ skinId = 0 } = {}) { this.skinId = skinId; this.prev = null; this.cur = null; }
-  push(state) { this.prev = this.cur; this.cur = snapshot(state, { skinId: this.skinId }); return this.cur; }
-  view(alpha = 1) { return interpolate(this.prev, this.cur, alpha); }
+  constructor({ skinId = 0 } = {}) {
+    this.skinId = skinId;
+    this.prev = null;
+    this.cur = null;
+    this.deadAt = null;
+  }
+
+  push(state, nowMs = performance.now()) {
+    this.prev = this.cur;
+    this.cur = snapshot(state, { skinId: this.skinId });
+    if (this.cur?.alive !== false) this.deadAt = null;
+    else if (this.deadAt === null || this.prev?.tick !== this.cur.tick) this.deadAt = nowMs;
+    return this.cur;
+  }
+
+  view(alpha = 1, nowMs = performance.now()) {
+    const view = interpolate(this.prev, this.cur, alpha);
+    if (view?.alive === false) view.terminalAgeMs = terminalAgeMs(nowMs, this.deadAt);
+    return view;
+  }
 }
 
 const lerp = (a, b, t) => a + (b - a) * t;
@@ -188,6 +213,7 @@ export class PracticeSession {
   }
 
   tick(nowMs = 0) {
+    if (this.phase !== 'running') return;
     const buttons = this.controls.consume();
     const before = this.cur;
     const next = this.engine.stepRun(this.run, buttons);
@@ -233,6 +259,8 @@ export class PracticeSession {
   }
 
   view() {
-    return interpolate(this.prev, this.cur, this.alpha());
+    const view = interpolate(this.prev, this.cur, this.alpha());
+    if (this.phase === 'dead') view.terminalAgeMs = terminalAgeMs(this.lastNow, this.deadAt);
+    return view;
   }
 }

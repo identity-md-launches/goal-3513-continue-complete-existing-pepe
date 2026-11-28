@@ -394,7 +394,8 @@ export class Renderer {
     const dead = phase === 'dead' || v.alive === false;
     const place = characterPlacement(v.heightPx, chars && chars.anchor, pose.bobPx);
     const img = this.sprites.characters;
-    const blink = dead && !this.reduced && Math.floor(globalThis.performance ? performance.now() / 120 : 0) % 2 === 0;
+    const age = v.terminalAgeMs ?? 0;
+    const blink = dead && !this.reduced && age < 360 && Math.floor(age / 120) % 2 === 0;
     ctx.globalAlpha = blink ? 0.45 : dead && this.reduced ? 0.6 : 1;
     if (img) {
       const row = skinRow(chars, v.skinId | 0);
@@ -429,13 +430,26 @@ export class Renderer {
     const fx = this.meta.characters && this.meta.characters.effects;
     if (!img || !fx || this.reduced) return;
     const tick = v.tick || 0;
+    if (this.lastTick != null && tick < this.lastTick) {
+      this.reviveAt = null;
+      this.lastLives = null;
+    }
+    this.lastTick = tick;
     if (this.lastLives != null && v.livesLeft < this.lastLives) this.reviveAt = tick;
     this.lastLives = v.livesLeft;
     let name = null, age = 0;
-    if (v.alive === false && v.deathTick >= 0) { age = (tick - v.deathTick) * TICK_MS; name = age < 160 ? 'hit' : 'death'; if (name === 'death') age -= 160; }
-    else if (this.reviveAt != null) { age = (tick - this.reviveAt) * TICK_MS; if (age < 370) name = 'revive'; }
+    if (v.alive === false && v.deathTick >= 0) {
+      age = v.terminalAgeMs ?? 0;
+      const hitMs = fx.animations.hit.frameMs.reduce((sum, ms) => sum + ms, 0);
+      name = age < hitMs ? 'hit' : 'death';
+      if (name === 'death') age -= hitMs;
+    } else if (this.reviveAt != null) {
+      age = (tick - this.reviveAt) * TICK_MS;
+      name = 'revive';
+    }
     if (!name) return;
     const a = fx.animations[name];
+    if (age >= a.frameMs.reduce((sum, ms) => sum + ms, 0)) return;
     let i = 0, t = age;
     while (i < a.columns.length - 1 && t >= a.frameMs[i]) { t -= a.frameMs[i]; i++; }
     const col = fx.columns.find((c) => c.col === a.columns[i]);

@@ -59,6 +59,14 @@ export class ControlState {
   }
 }
 
+const INTERACTIVE = [
+  'button', 'a[href]', 'area[href]', 'input', 'select', 'textarea', 'summary',
+  'audio[controls]', 'video[controls]', '[tabindex]:not([tabindex="-1"])',
+  '[role="button"]', '[role="link"]', '[role="checkbox"]', '[role="radio"]',
+  '[role="switch"]', '[role="slider"]', '[role="combobox"]', '[role="menuitem"]',
+  '[role="spinbutton"]', '[role="tab"]', '[role="textbox"]',
+].join(',');
+
 // Wire DOM events. `onAction(name)` receives 'start' / 'pause' / 'mute' meta actions.
 // Returns a function that removes every listener.
 export function bindControls({ target = globalThis, controls, jumpEl, duckEl, onAction, isTyping, onGesture } = {}) {
@@ -72,21 +80,30 @@ export function bindControls({ target = globalThis, controls, jumpEl, duckEl, on
   // any first key/pointer gesture may unlock audio (browser autoplay policy); never alters inputs
   for (const t of ['pointerdown', 'keydown']) on(target, t, () => { if (onGesture) onGesture(); }, true);
   on(target, 'keydown', (e) => {
-    if (isTyping && isTyping(e)) return;
-    const bit = maskForKey(e.code);
+    if (e.defaultPrevented || e.isComposing || (isTyping && isTyping(e))) return;
+    const source = e.composedPath?.()[0] || e.target;
+    const interactive = source?.closest?.(INTERACTIVE);
+    const activation = e.code === 'Space' || e.code === 'Enter';
+    const padBit = activation && interactive
+      ? (interactive === jumpEl ? BTN_JUMP : interactive === duckEl ? BTN_DUCK : 0)
+      : 0;
+    if (!padBit && (interactive || source?.isContentEditable)) return;
+    const bit = padBit || maskForKey(e.code);
     if (bit) {
       e.preventDefault();
       // a press that starts or replays the run is consumed by that action, not sent as a jump
-      if (!e.repeat && onAction && onAction('input', bit) === true) { controls.held.set('key:' + e.code, 0); return; }
+      if (e.repeat) return;
+      if (onAction && onAction('input', bit) === true) { controls.held.set('key:' + e.code, 0); return; }
       controls.press('key:' + e.code, bit);
       return;
     }
+    if (e.repeat) return;
     if (e.code === 'Enter') { e.preventDefault(); onAction && onAction('start'); }
     else if (e.code === 'KeyP' || e.code === 'Escape') onAction && onAction('pause');
     else if (e.code === 'KeyM') onAction && onAction('mute');
   });
   on(target, 'keyup', (e) => {
-    if (maskForKey(e.code)) controls.release('key:' + e.code);
+    controls.release('key:' + e.code);
   });
   on(target, 'blur', () => controls.releaseAll());
 
