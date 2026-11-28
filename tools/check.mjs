@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { cli, filesIn, ROOT } from './common.mjs';
+import { vendoredSolc } from '../script/lib.mjs';
 
 const checkName = /^check(?:[-_].+)?\.(?:mjs|js|cjs|py|sh)$/;
 const forkContracts = '^(RunArcadeForkTest|RunArcadeIntegrationForkTest|ContractAuditForkTest)$';
@@ -71,6 +72,10 @@ cli(async () => {
   const temp = mkdtempSync(join(cache, 'aggregate-'));
   process.once('exit', () => rmSync(temp, { recursive: true, force: true }));
   const env = { ...process.env, TMPDIR: temp, PEPERUN_AGGREGATE_CHECK_ACTIVE: '1' };
+  // Forge must not depend on a network solc install: pin the committed, upstream-hash-checked compiler.
+  if (!env.FOUNDRY_SOLC) {
+    try { const solc = vendoredSolc(); if (solc) env.FOUNDRY_SOLC = solc.path; } catch (error) { console.log(`vendored solc unavailable: ${error.message}`); }
+  }
   if (lane === 'offline') {
     for (const key of ['IMD_FORK_RPC', 'SWAP_FORK_RPC_URL', 'RPC_URL', 'SEPOLIA_RPC_URL']) delete env[key];
   }
@@ -115,7 +120,7 @@ cli(async () => {
     }
     console.log(`\nRunning ${name}`);
     console.log(`Running ${tests.length} test files with node --test; ${transportSuite} runs in ${transportCheck}`);
-    const args = ['--test', '--test-reporter=tap', ...tests.map(file => `./${file}`)];
+    const args = ['--test', '--test-timeout=600000', '--test-force-exit', '--test-reporter=tap', ...tests.map(file => `./${file}`)];
     const child = spawn(node, args, { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'inherit'] });
     let tail = '';
     child.stdout.setEncoding('utf8');
@@ -123,9 +128,14 @@ cli(async () => {
       process.stdout.write(chunk);
       tail = (tail + chunk).slice(-8192);
     });
+    // Bounded: a suite that leaves a server or socket open must not hold the aggregate forever.
     const status = await new Promise(resolve => {
-      child.once('error', error => resolve(error.message));
-      child.once('close', (code, signal) => resolve(signal ?? code));
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        resolve('deadline exceeded after 1200s');
+      }, 1_200_000);
+      child.once('error', error => { clearTimeout(timer); resolve(error.message); });
+      child.once('close', (code, signal) => { clearTimeout(timer); resolve(signal ?? code); });
     });
     const passed = status === 0 &&
       ['pass [1-9]\\d*', 'skipped 0', 'todo 0'].every(summary => new RegExp(`^# ${summary}$`, 'm').test(tail));

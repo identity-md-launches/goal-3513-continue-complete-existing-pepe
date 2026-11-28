@@ -28,7 +28,7 @@
       "CR-07": "accepted-risk-disclosure",
       "CR-08": "accepted-risk-disclosure",
       "CR-09": "accepted-risk-disclosure",
-      "CR-10": "open"
+      "CR-10": "fixed"
     },
     "system": {
       "SR-01": "open",
@@ -80,7 +80,7 @@
     }
   },
   "evidenceSha256": {
-    "docs/audit/contracts/report.json": "78cb8f3e036fe4230d1d6297a436651ef2caeafc419bbaa82c3b2b81e415cdd2",
+    "docs/audit/contracts/report.json": "37245275522f69d89e6868a7078fb84b6ae35f257045295518eb25bf88f1ba75",
     "docs/audit/contracts/report.md": "8caab6005e824acdca91aa5463e954448ffc964adcd5bcc93288847636592de5",
     "docs/audit/contracts/check.mjs": "821f80d286781a22a36fa04cdf40d98154f11f71a68759ef433439ef6994e383",
     "docs/audit/system/report.json": "4312bceec2431a93d87eb599ca76862b852666930e87c7912008fa45b9dfc360",
@@ -102,8 +102,8 @@
     "docs/audit/contracts/evidence/episode-3/fork-landed-test-run.txt": "87a5efde4cbfe48efd31f15fab5615d4ed8a756f0f580f5a923fe89c1e58cf35",
     "docs/audit/contracts/evidence/episode-3/chain-reads.txt": "45c8de923f598ffa73d929cdce3c80a9bb024b081eb0137baa3c038ebbf6d47a",
     "docs/audit/contracts/evidence/episode-3/bytecode-verification.txt": "2980b5fd7d802c925f8eb63e0ce421798613eed4bfbd28b7ccc720dec9efc6fb",
-    "deployments/manifest.json": "6c1a993f31d22d085619e701014bf14dbeb6a1c9d6b23337b358f2badf287768",
-    "tools/check.mjs": "2299b46bacbf15d50c3c23ae921bc7c98b5e0e8b997695a6d814e9949b6b61f7",
+    "deployments/manifest.json": "55c34977bc488963b74b9045a10436bb714181c8c984454cf39bdebf70571349",
+    "tools/check.mjs": "31310204c98772c09048939b6abf730efe44a757431a6351468f921ad1747fe3",
     "docs/canonical-recovery/evidence.json": "2b4c00b6687214ba4f832b0ebc09224c2898a674cf30c5872e37dc8484cea342",
     "docs/evidence-transport/README.md": "35f049a14830df547537ab899bea6436b933f80085ad051cb9ab3febbc66575c"
   }

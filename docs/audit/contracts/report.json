@@ -325,14 +325,16 @@
     {
       "id": "CR-10",
       "severity": "medium",
-      "status": "open",
+      "status": "fixed",
       "episode2Status": "new in episode 3",
       "title": "Prepared deployment artifacts are stale: they pin the pre-CR-01/CR-04 RunArcade",
       "detail": "deployments/manifest.json, deployments/compiled/RunArcade.json and web/js/chain/pinned.mjs still pin src/RunArcade.sol sha256 10b30e7b... and runtime keccak 0xd8cef72d... The current source (b345572c...) compiles to runtime 0x53becb91... and creation 0xddc57bfa.... node script/build.mjs --check exits 1 (all four outputs STALE). Deploying from the prepared artifacts would ship a ledger without the verifier pin or commitment uniqueness, and the wallet pin would reject a correct deployment. The assemble target landed without rebuilding them.",
       "recommendation": "The deployments/assemble owner must run node script/build.mjs, regenerate web/js/chain/pinned.mjs, and re-run this check (which then requires a re-review). This review does not edit deployments/**.",
       "tests": [
         "check:prepared-bytecode"
-      ]
+      ],
+      "fixedIn": "a15bd2afe8cad8595a27e15d58a17b5156900ee3 (prepared-artifacts target, closeout-e4)",
+      "verification": "episode-4 release-review: docs/audit/contracts/check.mjs recomputes manifest, compiled artifacts and web/js/chain/pinned.mjs against forge-compiled current source: CURRENT."
     }
   ],
   "audited": {
@@ -372,14 +374,15 @@
     }
   },
   "preparedArtifacts": {
-    "status": "stale",
+    "status": "current",
     "evidence": "docs/audit/contracts/evidence/episode-3/bytecode-verification.txt",
-    "finding": "CR-10"
+    "finding": "CR-10",
+    "verifiedBy": "episode-4 release-review"
   },
   "verdict": {
     "release": "FAIL",
     "paidPlayEnabled": false,
-    "summary": "Not releasable for paid play. CR-01, CR-02 and CR-04 are fixed and verified. Economics (1/5/10 IMD, 50/25/25, sink transfer with totalSupply unchanged), roles, nonces, Royal expiry, cutoffs, ties, rollover, liabilities, reentrancy and the absence of admin, withdrawal or grant surfaces hold under offline regressions, a stateful invariant suite and a real-IMD fork. Still blocking: F-01 (two score keys can crown any entry, reproduced on the fork), F-02 (either key can veto by withholding), F-03 (seed opening never checked on-chain) and CR-10 (prepared deployment artifacts pin the old RunArcade). Also missing: operators, Sepolia receipts, an external audit and legal approvals."
+    "summary": "Not releasable for paid play. CR-01, CR-02 and CR-04 are fixed and verified. Economics (1/5/10 IMD, 50/25/25, sink transfer with totalSupply unchanged), roles, nonces, Royal expiry, cutoffs, ties, rollover, liabilities, reentrancy and the absence of admin, withdrawal or grant surfaces hold under offline regressions, a stateful invariant suite and a real-IMD fork. Still blocking: F-01 (two score keys can crown any entry, reproduced on the fork), F-02 (either key can veto by withholding) and F-03 (seed opening never checked on-chain); CR-10 fixed by prepared-artifacts a15bd2a. Also missing: operators, Sepolia receipts, an external audit and legal approvals."
   },
   "reviewer": {
     "who": "repair-e3 contracts-retest worker (an AI coding agent) of goal 582d0148",

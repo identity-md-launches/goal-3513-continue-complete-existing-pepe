@@ -652,7 +652,7 @@
       "CR-07": "accepted-risk-disclosure",
       "CR-08": "accepted-risk-disclosure",
       "CR-09": "accepted-risk-disclosure",
-      "CR-10": "open"
+      "CR-10": "fixed"
     },
     "system": {
       "SR-01": "open",
