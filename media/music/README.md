@@ -1,26 +1,28 @@
-# PEPE RUN — music: `run.ogg`
+# PEPE RUN music
 
-Original chiptune loop composed and synthesised for PEPE RUN (no samples, no third-party material).
+The existing `media/music/run.ogg` URL serves the full 24-bar run loop at 150 BPM. The rest of the pack uses its lead, harmony, and synthesizer voices for shorter world themes and cues.
 
-| Property | Value |
-|---|---|
-| File | `media/music/run.ogg` (Ogg Vorbis, stereo, 44.1 kHz, VBR q5, 785,213 B) |
-| sha256 | `bfbfd1d9bf79b231af364c2b0ba772913086b9c356fd81a3148bc8d7dca7b4fc` |
-| Tempo | 150 BPM, 4/4, 24 bars (A 8 · B 8 · A' 6 + 2-bar turnaround) |
-| Exact loop | 1,693,440 samples = **38.400 s** (loop point = end of file → sample 0) |
-| Key / harmony | A minor: Am–F–C–G, B section Dm–F–Am–E, turnaround ends on E (V) resolving to Am downbeat |
-| Voices | triangle 8th-note bass pulse, 12.5%/50% square arp, 25% pulse lead hook w/ vibrato, sine kick, noise snare/hat |
+| Export | Use | Duration | Playback |
+| --- | --- | ---: | --- |
+| `run.ogg` | Lily Marsh and gameplay fallback | 38.400 s | Loop |
+| `neon-rooftops.ogg` | Brighter A-section arrangement at 165 BPM | 11.636 s | Loop |
+| `ruined-observatory.ogg` | Lower B-section arrangement at 138 BPM | 13.913 s | Loop |
+| `menu.ogg` | Drumless opening motif at 110 BPM | 8.727 s | Loop |
+| `game-over.ogg` | Low-register hook with a dominant ending | 1.625 s | One-shot |
+| `jackpot.ogg` | Hook in the relative major with a held chord | 2.156 s | One-shot |
 
-## Source
-- `run-score.mjs` — editable score (PROG, HOOK, HOOK_B arrays) and synthesiser. Rendered twice in sequence and
-  the 2nd pass kept, so note tails at the end wrap into the start (seamless join). Normalised to −6 dBFS peak for
-  headroom under SFX. Build: `npm i wasm-media-encoders && node run-score.mjs run.ogg 5`.
-- `measure.mjs` — decodes with `@wasm-audio-decoders/ogg-vorbis` and reports duration, peak, RMS, join delta.
+`manifest.json` supplies paths relative to its own location, gameplay world IDs, exact audio durations, loop bounds in samples, target master peaks in dBFS, and export hashes. All loops cover the full decoded file from sample zero through the exclusive end. `loop: null` identifies a one-shot. The app owns when to switch world tracks and when to play cues.
 
-## Measured (decoded run.ogg)
-- channels 2, sampleRate 44100, samples 1,693,440, seconds 38.4, decode errors 0
-- peak 0.4926 (−6.15 dBFS), RMS −19.51 dBFS
-- loop join |last−first| L 0.0072 / R 0.0025 vs mean adjacent-sample delta 0.0126 (max 0.3131) → no click
+## Build and verification
 
-## Provenance
-Written 2026-11-28 by an AI contributor (Claude) for the IdentityMD PEPE RUN goal; melody and arrangement original.
+From the checkout root, run `node media/music/build.mjs` to regenerate the Ogg Vorbis exports and manifest. Edit the full score and synth in `run-score.mjs` and the cue arrangements in `build.mjs`. The builder writes stereo 44.1 kHz Vorbis q2 and fixes each Ogg stream serial and page checksums for reproducibility.
+
+Run `node media/music/check.mjs` to regenerate in memory, compare the exact shipped bytes and manifest, and decode all six shipped Oggs. The check covers sample rate, channel count, exact sample count, finite PCM, clipping, peak and RMS levels, signal-to-error ratio against the rendered master, both channels of each loop seam, and one-shot boundaries. It also enforces the 2.5 MiB limit for the whole directory. Both commands use Node and the included [codec dependencies](vendor/README.md).
+
+The full run master matched the pinned prior job's two float PCM channels bit for bit. The local decoded run measured 1,693,440 samples per channel, a −6.44 dBFS peak, and a −20.62 dBFS RMS level. The maximum measured seam step across all four loops was 0.03137 full scale (run, left channel). All six exports had zero clipped samples. No listening check was performed. A listening pass on desktop and mobile remains open for musical balance against SFX, continuous playback across loop seams, and transitions between tracks in the app.
+
+## Provenance and rights
+
+The full run composition and synthesis source came from IdentityMD job `04ee3159-9e64-4d01-bf0c-0cb280e0d7a1` at commit [95e58fe7d05acd08f47986e6b64f19c7050fc73d](https://github.com/identity-md-launches/launch-3507-deliver-one-original-production/commit/95e58fe7d05acd08f47986e6b64f19c7050fc73d). That commit contains the score, a WAV-analysis script, and the encoder. This pack renders from that score and synthesizes its arrangements without external recordings or samples.
+
+Music asset rights remain unresolved. Release review needs the prior job's applicable asset terms or written confirmation that the project may use, adapt, redistribute, and publish the score and its derivatives in PEPE RUN. The vendored codec licenses apply to the tools.
