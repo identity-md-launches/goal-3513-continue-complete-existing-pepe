@@ -4,7 +4,8 @@
 // Exit status 0 means only "the review evidence is current and consistent". It is NEVER a release
 // approval: the RELEASE VERDICT is printed separately and stays FAIL while any blocking finding is open.
 import { spawnSync } from 'node:child_process';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, mkdtempSync, cpSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -28,7 +29,32 @@ function run(cmd, args, env = {}) {
   if (r.error) return { status: 127, out: String(r.error.message) };
   return { status: r.status ?? 1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
 }
-const forge = (args, env) => run('forge', args, env);
+// forge runs in an isolated copy (outside the repository) holding only foundry.toml, src/ and the two audited
+// test directories: other targets' test files changing at the same time cannot break this compile, and
+// nothing (cache/, out/, a solc download) is ever written inside the repository.
+const WS = mkdtempSync(join(tmpdir(), 'peperun-contract-audit-'));
+process.on('exit', () => { try { rmSync(WS, { recursive: true, force: true }); } catch {} });
+for (const p of ['foundry.toml', 'src', 'lib', 'remappings.txt', 'test/audit-contracts', 'test/arcade']) {
+  if (existsSync(join(ROOT, p))) cpSync(join(ROOT, p), join(WS, p), { recursive: true });
+}
+function runIn(cwd, cmd, args, env = {}) {
+  const r = spawnSync(cmd, args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: { ...process.env, ...env } });
+  if (r.error) return { status: 127, out: String(r.error.message) };
+  return { status: r.status ?? 1, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+}
+let forgeEnv = {};
+const forge = (args, env = {}) => runIn(WS, 'forge', args, { ...forgeEnv, ...env });
+{
+  // foundry.toml pins solc 0.8.26 with offline = true: when that compiler is not cached on this machine, let forge
+  // install it into its own compiler cache (never the repository) and retry once.
+  let b = forge(['build']);
+  if (b.status !== 0 && /solc|svm|compiler|offline/i.test(b.out)) {
+    console.log('info offline build failed; retrying once with FOUNDRY_OFFLINE=false so forge can install solc 0.8.26 into its own cache');
+    b = forge(['build'], { FOUNDRY_OFFLINE: 'false' });
+  }
+  expect(b.status === 0, `forge build of src/ + audited tests in an isolated copy${b.status ? `: ${b.out.slice(-1500)}` : ''}`);
+  console.log(`info ${run('forge', ['--version']).out.split('\n')[0]}`);
+}
 const summary = (out) => out.split('\n').filter((l) => /\[(PASS|FAIL)|Suite result/.test(l)).join('\n');
 
 // ------------------------------------------------------------------ report structure
@@ -201,7 +227,7 @@ for (const fd of findings) for (const t of fd.tests ?? []) if (!t.startsWith('te
 
 // ------------------------------------------------------------------ fork: re-run only when an archive RPC is provided
 if (process.env.IMD_FORK_RPC) {
-  const r = forge(['test', '--match-path', TEST_FILE, '--match-contract', '^ContractAuditForkTest$', '-vv']);
+  const r = forge(['test', '--match-path', TEST_FILE, '--match-contract', '^ContractAuditForkTest$', '-vv'], { FOUNDRY_OFFLINE: 'false' });
   console.log(summary(r.out));
   expect(r.status === 0 && r.out.includes(`afterSettle.totalSupply: ${f.totalSupply}`) && r.out.includes(`fork.blockhash(n-1): ${f.parentHash}`), 'FORK re-run matches recorded evidence');
 } else {

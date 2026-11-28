@@ -127,3 +127,13 @@ the fork as **NOT RUN** and validates the recorded, hash-pinned logs instead.
 node docs/audit/contracts/check.mjs                 # evidence validity; prints RELEASE VERDICT separately
 IMD_FORK_RPC=<archive RPC serving block 26511406> node docs/audit/contracts/check.mjs   # also re-runs the fork
 ```
+
+`check.mjs` runs forge in an isolated temporary copy outside the repository (`foundry.toml`, `src/`,
+`test/audit-contracts/`, `test/arcade/`), so test files other targets add elsewhere under `test/` cannot break the
+compile, and no `cache/`, `out/` or compiler download is ever written inside the repository. `foundry.toml` pins
+solc 0.8.26 with `offline = true`; on a machine without that compiler cached the first build fails, and the check
+retries once with `FOUNDRY_OFFLINE=false` so forge installs it into its own compiler cache. A previous run of this
+check on another machine failed with every PoC/regression test reported as "did not pass": that is the signature
+of the whole compile failing, which this change addresses (reproduced with an empty compiler cache: the retry
+installs solc and all suites pass). Verified with forge 1.8.3 and 1.9.0; the offline suites also pass with fuzz
+seeds 1, 7, 99 and 12345 at 1,000 runs.
