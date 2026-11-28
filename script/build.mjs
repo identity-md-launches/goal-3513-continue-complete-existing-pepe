@@ -3,7 +3,7 @@
 //   node script/build.mjs           write deployments/compiled/*
 //   node script/build.mjs --check   rebuild in memory and fail if committed artifacts differ
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
-import { rel, findSolc, buildArtifacts, assertSettingsMatchFoundry, currentRulesHash, sourceRulesHash, SOURCES, fileSha256, SOLC } from './lib.mjs';
+import { rel, findSolc, buildArtifacts, assertSettingsMatchFoundry, currentRulesHash, sourceRulesHash, SOURCES, SETTINGS, fileSha256, SOLC } from './lib.mjs';
 
 export const OUTPUTS = ['deployments/compiled/RunVerifier.json', 'deployments/compiled/RunArcade.json', 'deployments/compiled/standard-json-input.json', 'deployments/manifest.json'];
 
@@ -17,10 +17,28 @@ export function generate(solc) {
   const manifest = {
     schema: 'peperun.deployment-manifest/1',
     deployOrder: ['RunVerifier', 'RunArcade'],
-    compiler: { solc: SOLC.longVersion, solcBinarySha256: SOLC.linuxAmd64.sha256, foundryToml: 'unchanged; settings mirrored and cross-checked' },
+    compiler: {
+      solc: SOLC.longVersion,
+      solcBinarySha256: SOLC.linuxAmd64.sha256,
+      solcBinaryKeccak256: SOLC.linuxAmd64.keccak256,
+      upstream: SOLC.linuxAmd64.url,
+      vendored: { path: SOLC.vendored.path, encoding: 'brotli', sha256: SOLC.vendored.sha256, licence: SOLC.vendored.licence, licenceSha256: SOLC.vendored.licenceSha256 },
+      foundryToml: 'unchanged; settings mirrored and cross-checked',
+    },
+    verification: {
+      compilerVersion: `v${SOLC.longVersion}`,
+      optimizer: SETTINGS.optimizer,
+      evmVersion: SETTINGS.evmVersion,
+      viaIR: false,
+      metadata: SETTINGS.metadata,
+      licence: 'MIT',
+      standardJsonInput: 'deployments/compiled/standard-json-input.json',
+      standardJsonInputSha256: artifacts.RunArcade.standardJsonInputSha256,
+      contracts: { RunVerifier: 'src/RunVerifier.sol:RunVerifier', RunArcade: 'src/RunArcade.sol:RunArcade' },
+    },
     rules: { rulesVersion: rules.rulesVersion, rulesHash: rules.rulesHash, engineSha256: rules.engineSha256, dependencies: rules.dependencies, derivedFrom: 'backend/protocol/hashing.mjs rulesHash() over game/engine.mjs and game/rules-manifest.json dependency bytes' },
     sources: Object.fromEntries(SOURCES.map((s) => [s, fileSha256(s)])),
-    contracts: Object.fromEntries(Object.entries(artifacts).map(([n, a]) => [n, { creationBytecodeKeccak256: a.creationBytecodeKeccak256, runtimeBytecodeKeccak256: a.runtimeBytecodeKeccak256, creationBytes: (a.creationBytecode.length - 2) / 2, runtimeBytes: (a.runtimeBytecode.length - 2) / 2, constructor: a.constructor.inputs }])),
+    contracts: Object.fromEntries(Object.entries(artifacts).map(([n, a]) => [n, { creationBytecodeKeccak256: a.creationBytecodeKeccak256, runtimeBytecodeKeccak256: a.runtimeBytecodeKeccak256, creationBytes: (a.creationBytecode.length - 2) / 2, runtimeBytes: (a.runtimeBytecode.length - 2) / 2, constructor: a.constructor.inputs, immutableOffsets: Object.fromEntries(Object.entries(a.immutableReferences).map(([id, refs]) => [id, refs.map((r) => r.start)])) }])),
   };
   const files = {
     'deployments/compiled/RunVerifier.json': artifacts.RunVerifier,

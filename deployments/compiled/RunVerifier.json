@@ -18,15 +18,15 @@
       "viaIR": false
     }
   },
-  "standardJsonInputSha256": "0xe81fb4390644ea224cbd11acdfbd30f04c63d76361bd802ce7b1c1f83c85fc39",
+  "standardJsonInputSha256": "0x4b0620db1969debace2deb5997e07a66f396d7df294589e11a4d862dcb227259",
   "sourceHashes": {
     "src/RunVerifier.sol": {
       "sha256": "0x39ca7f88291f27d2c8394248be158248c2b2b27cba5eea1b9d09fc7a92adcd7d",
       "keccak256": "0xd188380bae9c47325cedce6d6dedd115e72ebe3c098b3c9842b4a84c75c46e9d"
     },
     "src/RunArcade.sol": {
-      "sha256": "0x10b30e7b5482f6ab11b0c8a9b6b947d2bf344361828bbc96da4a531cc449f688",
-      "keccak256": "0xe1e2e1ccf79cee878dbd0e8e8f03f7c71413ab0d2428790080695058446c9dac"
+      "sha256": "0xb345572c61ed69b836b34f6eb0a19fa4f2fe84490c6136f81bb0fb45bd3288b3",
+      "keccak256": "0x8dcfdb5b04c32cd7279a5e597feebf3bf9eec5c989b3b1d96ccde8627c7ab437"
     },
     "src/arcade/IArcadeToken.sol": {
       "sha256": "0xdb9816ec090ebd26d154b4478e6d2489ca00882f88f286277b56f10b054f2c35",

@@ -15,7 +15,9 @@
 | `script/deploy.mjs` | `plan`, `initcode`, `ctor-args`, `verify-onchain` (read-only) |
 | `script/rehearse.mjs` | `fork`, `sepolia`, `steps`. Each run reports exactly one status: `passed`, `failed`, `skipped`, `error`, `receipts-unverified` or `verified` |
 | `script/receipts.mjs` | Verifies the creation transactions and purchase, score, settlement and rollover events against the supplied receipts |
-| `script/check.mjs` | Tests the schema, guards and encoding. It always checks offline that the committed artifacts, the standard-JSON input and the manifest were built from the current sources, settings and rules hash. When the pinned solc can be found (`$SOLC`, `.cache/solc`, `~/.svm`, `PATH`) or downloaded with its sha256 pin, it also compares them byte for byte with a fresh build and with `forge build`. If no compiler is available, it prints `NOT RUN fresh-compile comparison` rather than claiming a pass. Before any deployment, operators must run it with `SOLC=/path/to/solc-0.8.26` |
+| `script/check.mjs` | Tests the schema, guards and encoding. It always checks offline that the committed artifacts, the standard-JSON input and the manifest were built from the current sources, settings and rules hash. It also compares them byte for byte with a fresh build and with `forge build`. That build uses the committed compiler in `script/vendor/solc/`. On platforms other than linux-amd64 it uses `$SOLC`, `~/.svm` or `PATH`. The compiler must match the exact upstream hash on linux-amd64 and the exact long version elsewhere. If no compiler is available, it prints `NOT RUN fresh-compile comparison` rather than claiming a pass |
+| `script/vendor/solc/` | The upstream solc `0.8.26+commit.8a97fa7a` linux-amd64 binary, brotli-compressed, plus its GPL-3.0 licence and provenance README. It is unpacked to the OS temp directory and checked against the upstream sha256 and keccak256 before every use. No network is needed |
+| `test/artifact-refresh/check.mjs` | The reproduction check for the prepared artifacts and browser pins (see "Prepared-artifact evidence" below) |
 
 Rules hash: `0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338` (`peperun-physics/2`). The check recomputes it from the source files.
 
@@ -88,6 +90,90 @@ The guards reject these values:
 
 ## Checks
 
-`node script/check.mjs` must exit 0. If the pinned solc is missing it downloads it into `.cache/solc/`, checks its sha256, and uses it. You can point it at your own copy with `SOLC=/path`.
+`node script/check.mjs` and `node test/artifact-refresh/check.mjs` must exit 0. Both use the vendored compiler offline. Only on a platform without the vendored binary does `script/check.mjs` fall back. It then looks for `SOLC=/path`, `~/.svm` or `PATH`, and finally downloads the compiler into the OS temp directory with its sha256 pin.
 
 Explorer API access or access to an explorer’s Standard JSON submission is required. The exact submission input is `deployments/compiled/standard-json-input.json`. Keep any explorer credential in the operator environment.
+
+## Prepared-artifact evidence (closeout-e4, closes CR-10 / SR-11 for the generated outputs)
+
+**Not deployed.** Nothing was broadcast. No Solidity was edited. Both chain descriptors still have every role, operator, deployer, RPC and deployed address set to `null`. The Sepolia evidence is still `status: not-run`.
+
+**CR-10 and SR-11.** The prepared artifacts and browser pins were built from RunArcade `10b30e7b…`. They are now regenerated from the current audited source. `script/build.mjs` regenerated the artifacts and `web/js/chain/build-pinned.mjs` regenerated the pins. The new RunArcade runtime differs from the one the earlier audits pinned. Its bytecode still needs the final review to re-review it. The historical audit reports are left for that review to refresh. Until then, `docs/audit/contracts/check.mjs` reports its own `preparedArtifacts.status: "stale"` as out of date against the live state, which is now `current`.
+
+### Compiler
+
+| Item | Value |
+|---|---|
+| solc | `0.8.26+commit.8a97fa7a` (`foundry.toml` `solc = "0.8.26"`, unchanged) |
+| Upstream binary sha256 | `0xd5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93f149ef` |
+| Upstream binary keccak256 | `0x9d138fc8bb5c20b4aaaa3a868d16eb897584ce8536a5c3a466d718e47ccbafb7` |
+| Upstream source | `https://binaries.soliditylang.org/linux-amd64/list.json` |
+| Vendored file | `script/vendor/solc/solc-linux-amd64-v0.8.26+commit.8a97fa7a.br` |
+| Vendored file sha256 | `0x41464c75ee4a6872d83eb1f48589e2afe28b0dae8aa22aeb3ea7b7c97c8ee694` |
+| Licence | GPL-3.0, `script/vendor/solc/LICENSE.txt`, sha256 `0x0ae0485a5bd37a63e63603596417e4eb0e653334fa6c7f932ca3a0e85d4af227` |
+| Settings | optimizer on, 200 runs, `cancun`, viaIR off, `bytecodeHash: none`, `appendCBOR: false` |
+| Explorer verification | compiler `v0.8.26+commit.8a97fa7a`, standard JSON `deployments/compiled/standard-json-input.json`, licence MIT |
+
+### Tested hashes
+
+| Item | Value |
+|---|---|
+| `src/RunVerifier.sol` sha256 | `0x39ca7f88291f27d2c8394248be158248c2b2b27cba5eea1b9d09fc7a92adcd7d` |
+| `src/RunArcade.sol` sha256 | `0xb345572c61ed69b836b34f6eb0a19fa4f2fe84490c6136f81bb0fb45bd3288b3` |
+| `src/arcade/IArcadeToken.sol` sha256 | `0xdb9816ec090ebd26d154b4478e6d2489ca00882f88f286277b56f10b054f2c35` |
+| Standard-JSON input sha256 | `0x4b0620db1969debace2deb5997e07a66f396d7df294589e11a4d862dcb227259` |
+| RunVerifier creation keccak256 (3,301 B) | `0x34c2af0e720c32ea1d2a801f0747fa435f123b610a67d6dcc10330553226e57f` |
+| RunVerifier runtime keccak256 (3,273 B, no immutables) | `0x43b00f9610d6dc2759a6ea1c1c9ca53d1b362b54767ca88fe27bcdb6ae3dedb8` |
+| RunArcade creation keccak256 (16,363 B, before the constructor args) | `0xddc57bfa301b4da8b9d18a111581ce6853ea653e2b28b6ba06830941c618e473` |
+| RunArcade runtime keccak256 (11,358 B, immutables zeroed) | `0x53becb91ebe0ee3e5f7a66cf1bfd3572f1889c04d7fcca6f577b090eabc425c6` |
+| Rules hash (`peperun-physics/2`) | `0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338` |
+| `web/js/chain/pinned.mjs` sha256 | `0x6bee4311d5f9958e0b02abce6f2c864d80c6c4510e5f305df8c2d130e7497b3b` |
+
+The RunArcade immutable offsets are in `deployments/manifest.json` `contracts.RunArcade.immutableOffsets`, keyed by AST id. The browser has them in `PINNED.RunArcade.immutables`, keyed by name. The check resolves each AST id to its declared name from a fresh compile:
+
+- `IMD`
+- `VERIFIER`
+- `RULES_HASH`
+- `ADMISSION_AUTHORITY`
+- `SCORE_AUTHORITY`
+- `REPLAY_VERIFIER`
+- `UNIT`
+- `GENESIS_EPOCH`
+
+Constructor identity:
+- `RunVerifier()` takes no arguments.
+- `RunArcade(address verifier, address admissionAuthority, address scoreAuthority, address replayVerifier, address token)` takes five arguments. It is nonpayable.
+
+### Reproduce (offline, repository root, linux x86-64, Node 22, Forge)
+
+```sh
+node script/build.mjs                      # regenerate deployments/compiled/* and deployments/manifest.json
+node web/js/chain/build-pinned.mjs         # regenerate web/js/chain/pinned.mjs
+node script/build.mjs --check              # exit 0: committed artifacts == fresh vendored-solc build
+node web/js/chain/build-pinned.mjs --check # exit 0: pins == artifacts
+node script/check.mjs                      # 40 passed, 0 failed; fresh compile and forge cross-build both ran
+node web/js/chain/check.mjs                # 26 passed, 0 failed
+node test/artifact-refresh/check.mjs       # 15 passed, 0 failed
+```
+
+`test/artifact-refresh/check.mjs` checks the following:
+- The vendored file decompresses to the upstream sha256 and keccak256.
+- `findSolc` resolves to the vendored copy with no network.
+- Every script above runs, and none of them prints a `NOT RUN` compiler or forge skip.
+- The committed standard-JSON input recompiles to the committed creation and runtime code, ABI, selectors and `immutableReferences`.
+- A fresh `forge build --offline --use <vendored solc>` matches the committed creation and runtime bytecode and ABI. The build runs in a temporary export holding only `src/` and the root `foundry.toml`.
+- The manifest and browser pins match the artifacts.
+- The economics constants are present (sink `0x000000000000000000000000000000000000dEaD`, developer `0x83027AD9d0D5374335086c539dADD1db983441B0`, prices 1/5/10 IMD).
+- The chain descriptors are unset, and the Sepolia evidence is not run.
+- This section lists every hash above.
+
+Recorded run (2026-11-28): every command above exited 0, with Forge 1.9.0.
+
+Not tested here:
+- Any live chain.
+- The Sepolia rehearsal.
+- The mainnet fork run, because it needs `IMD_FORK_RPC`.
+- Explorer verification.
+- Platforms other than linux-amd64. On those, `script/check.mjs` uses `$SOLC`, `~/.svm` or `PATH`, and the artifact-refresh check reports failure rather than skipping.
+
+Still missing (requester/operators): every input under "Absent inputs" above.

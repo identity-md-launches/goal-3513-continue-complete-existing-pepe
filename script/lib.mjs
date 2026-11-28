@@ -1,7 +1,9 @@
 // Shared, dependency-free deployment preparation helpers for PEPE RUN.
 // Nothing here holds keys, signs, or broadcasts. Operators sign with their own wallets.
-import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync } from 'node:fs';
+import { readFileSync, existsSync, mkdirSync, writeFileSync, chmodSync, renameSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { brotliDecompressSync } from 'node:zlib';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -17,6 +19,18 @@ export const SOLC = Object.freeze({
   linuxAmd64: {
     url: 'https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.26+commit.8a97fa7a',
     sha256: '0xd5f23436f443edb85d8e76906d12f0a86ce0490e7663a9e608efeb7a93f149ef',
+    // keccak256 published by soliditylang.org in linux-amd64/list.json for this build.
+    keccak256: '0x9d138fc8bb5c20b4aaaa3a868d16eb897584ce8536a5c3a466d718e47ccbafb7',
+    ipfs: 'Qmctr14Exi4R3nbhcg3fYsMDesZ8PBzfgPpLfprvFy7ANZ',
+    bytes: 15434456,
+  },
+  // Offline copy committed as an ordinary file: the upstream binary above, brotli-compressed
+  // (Node's built-in zlib decompresses it; no extra dependency). See script/vendor/solc/README.md.
+  vendored: {
+    path: 'script/vendor/solc/solc-linux-amd64-v0.8.26+commit.8a97fa7a.br',
+    sha256: '0x41464c75ee4a6872d83eb1f48589e2afe28b0dae8aa22aeb3ea7b7c97c8ee694',
+    licence: 'script/vendor/solc/LICENSE.txt',
+    licenceSha256: '0x0ae0485a5bd37a63e63603596417e4eb0e653334fa6c7f932ca3a0e85d4af227',
   },
 });
 export const SOURCES = Object.freeze(['src/RunVerifier.sol', 'src/RunArcade.sol', 'src/arcade/IArcadeToken.sol']);
@@ -66,13 +80,45 @@ export function sourceRulesHash() {
 
 // ------------------------------------------------------------------ compiler
 function solcSha(p) { return '0x' + createHash('sha256').update(readFileSync(p)).digest('hex'); }
-/** Finds the pinned solc: $SOLC, then a cached download, then (opt-in) downloads with sha256 pin. */
+/**
+ * Unpacks the committed, brotli-compressed upstream solc into the OS temp directory (never into the
+ * repository: nothing generated here may be committed) after checking the compressed file's sha256 and
+ * the unpacked binary's upstream sha256 and keccak256. Linux x64 only (that is the upstream binary).
+ */
+export function vendoredSolc() {
+  if (process.platform !== 'linux' || process.arch !== 'x64') return null;
+  const v = SOLC.vendored;
+  const src = rel(v.path);
+  if (!existsSync(src)) throw new Error(`vendored solc missing: ${v.path}`);
+  const packed = readFileSync(src);
+  if ('0x' + createHash('sha256').update(packed).digest('hex') !== v.sha256) throw new Error(`vendored ${v.path} sha256 mismatch`);
+  const dir = path.join(tmpdir(), `peperun-solc-${SOLC.linuxAmd64.sha256.slice(2, 18)}`);
+  const bin = path.join(dir, `solc-${SOLC.version}`);
+  if (!existsSync(bin) || solcSha(bin) !== SOLC.linuxAmd64.sha256) {
+    const raw = brotliDecompressSync(packed);
+    if ('0x' + createHash('sha256').update(raw).digest('hex') !== SOLC.linuxAmd64.sha256) throw new Error('unpacked vendored solc sha256 differs from upstream');
+    if (keccak256(raw) !== SOLC.linuxAmd64.keccak256) throw new Error('unpacked vendored solc keccak256 differs from upstream');
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${bin}.${process.pid}.part`;
+    writeFileSync(tmp, raw); chmodSync(tmp, 0o755); renameSync(tmp, bin);
+  }
+  if (solcSha(bin) !== SOLC.linuxAmd64.sha256) throw new Error('vendored solc changed after unpacking');
+  return { path: bin, sha256: SOLC.linuxAmd64.sha256, source: 'vendored' };
+}
+
+/**
+ * Finds the pinned solc. Order: the committed vendored copy (offline, upstream-hash checked), then $SOLC,
+ * ~/.svm and PATH, then (opt-in) a download with the sha256 pin into the OS temp directory.
+ * On linux-amd64 every candidate must have the upstream sha256; elsewhere `--version` must report the
+ * exact pinned long version.
+ */
 export function findSolc({ download = true } = {}) {
-  const cached = rel('.cache/solc/solc-0.8.26');
+  const vend = vendoredSolc();
+  if (vend) return vend;
+  const linux = process.platform === 'linux' && process.arch === 'x64';
   const home = process.env.HOME || '';
-  // Every candidate is accepted only if `--version` reports the exact pinned long version.
   const candidates = [
-    process.env.SOLC, cached,
+    process.env.SOLC,
     home && path.join(home, '.svm', SOLC.version, `solc-${SOLC.version}`),
     home && path.join(home, '.foundry', 'svm', SOLC.version, `solc-${SOLC.version}`),
     home && path.join(home, '.solc-select', 'artifacts', `solc-${SOLC.version}`, `solc-${SOLC.version}`),
@@ -81,16 +127,19 @@ export function findSolc({ download = true } = {}) {
   for (const c of candidates) {
     if (!existsSync(c)) continue;
     const r = spawnSync(c, ['--version'], { encoding: 'utf8' });
-    if (r.status === 0 && r.stdout.includes(SOLC.longVersion)) return { path: c, sha256: solcSha(c) };
+    if (r.status !== 0 || !r.stdout.includes(SOLC.longVersion)) continue;
+    const sha256 = solcSha(c);
+    if (linux && sha256 !== SOLC.linuxAmd64.sha256) continue;
+    return { path: c, sha256, source: 'local' };
   }
-  if (!download || process.platform !== 'linux' || process.arch !== 'x64') return null;
-  mkdirSync(path.dirname(cached), { recursive: true });
+  if (!download || !linux) return null;
+  const cached = path.join(tmpdir(), `peperun-solc-download-${SOLC.version}`);
   const r = spawnSync('curl', ['-sSfL', '--connect-timeout', '20', '--max-time', '180', '-o', cached + '.part', SOLC.linuxAmd64.url], { encoding: 'utf8' });
   if (r.status !== 0 || !existsSync(cached + '.part')) return null;
   if (solcSha(cached + '.part') !== SOLC.linuxAmd64.sha256) throw new Error('downloaded solc sha256 mismatch: refusing to use it');
   writeFileSync(cached, readFileSync(cached + '.part'));
   chmodSync(cached, 0o755);
-  return { path: cached, sha256: solcSha(cached) };
+  return { path: cached, sha256: solcSha(cached), source: 'download' };
 }
 
 export function compile(solcPath) {

@@ -6,70 +6,70 @@ export const PINNED = Object.freeze({
  "rulesVersion": "peperun-physics/2",
  "rulesHash": "0xc1ac72b3b48d0ae00785493643166df13ba8c0d160cbdcd6a9e32388e8e7a338",
  "compiler": "0.8.26+commit.8a97fa7a",
- "standardJsonInputSha256": "0xe81fb4390644ea224cbd11acdfbd30f04c63d76361bd802ce7b1c1f83c85fc39",
+ "standardJsonInputSha256": "0x4b0620db1969debace2deb5997e07a66f396d7df294589e11a4d862dcb227259",
  "sources": {
   "src/RunVerifier.sol": "0x39ca7f88291f27d2c8394248be158248c2b2b27cba5eea1b9d09fc7a92adcd7d",
-  "src/RunArcade.sol": "0x10b30e7b5482f6ab11b0c8a9b6b947d2bf344361828bbc96da4a531cc449f688",
+  "src/RunArcade.sol": "0xb345572c61ed69b836b34f6eb0a19fa4f2fe84490c6136f81bb0fb45bd3288b3",
   "src/arcade/IArcadeToken.sol": "0xdb9816ec090ebd26d154b4478e6d2489ca00882f88f286277b56f10b054f2c35"
  },
  "RunArcade": {
-  "runtimeBytecodeKeccak256": "0xd8cef72df20292861a7d7109af619869021eb26d66fe2d9f0ee610f33644bb59",
-  "runtimeBytes": 11230,
+  "runtimeBytecodeKeccak256": "0x53becb91ebe0ee3e5f7a66cf1bfd3572f1889c04d7fcca6f577b090eabc425c6",
+  "runtimeBytes": 11358,
   "immutables": {
    "IMD": [
-    1672,
-    2241,
-    2390,
-    2500,
-    2742,
-    2906,
-    3047,
-    5809,
-    7098,
-    7384,
-    7525,
-    7684,
-    7825,
-    7935,
-    8180,
-    8352,
-    8493,
-    8721,
-    8867,
-    9102,
-    9293,
-    9521,
-    9670
+    1717,
+    2286,
+    2435,
+    2545,
+    2787,
+    2951,
+    3092,
+    5937,
+    7226,
+    7512,
+    7653,
+    7812,
+    7953,
+    8063,
+    8308,
+    8480,
+    8621,
+    8849,
+    8995,
+    9230,
+    9421,
+    9649,
+    9798
    ],
    "VERIFIER": [
-    628,
-    3624,
-    6664
+    639,
+    3669,
+    6792
    ],
    "RULES_HASH": [
-    1633,
-    3535
+    1678,
+    3580
    ],
    "ADMISSION_AUTHORITY": [
-    1517,
-    3671
+    1562,
+    3716
    ],
    "SCORE_AUTHORITY": [
-    1209,
-    6711
+    1254,
+    6839
    ],
    "REPLAY_VERIFIER": [
-    1256,
-    6745
+    1301,
+    6873
    ],
    "UNIT": [
-    1333,
-    5389,
-    5442,
-    5503
+    1378,
+    5517,
+    5570,
+    5631
    ],
    "GENESIS_EPOCH": [
-    719
+    730
    ]
   },
   "methodIdentifiers": {
@@ -113,6 +113,7 @@ export const PINNED = Object.freeze({
    "purchase((address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32,bytes32,bytes32),bytes)": "24d72a02",
    "royalActive(address)": "66863d92",
    "royalEpochPlusOne(address)": "d43b6267",
+   "seedCommitmentUsed(bytes32)": "446e44f9",
    "settle()": "11da60b4",
    "skinMask(address)": "38e2cb2a",
    "submitScore((address,bytes32,uint256,uint256,bool,bytes32,bytes32,bytes32,uint256),bytes,bytes)": "f36fe857",
