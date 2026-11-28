@@ -5,8 +5,9 @@ import { rel, isAddress, isChecksummed, CHAINS, MAINNET_IMD, SINK, DEV } from '.
 
 export const ROLE_KEYS = Object.freeze(['admissionAuthority', 'scoreAuthority', 'replayVerifier']);
 export const REHEARSAL_STEPS = Object.freeze([
-  'deployRunVerifier', 'deployRunArcade', 'approveEntry', 'purchaseEntry', 'approveSkin', 'purchaseSkin',
-  'approveRoyal', 'purchaseRoyal', 'submitScore', 'settleWinnerWeek', 'settleEmptyWeekRollover',
+  'deployRunVerifier', 'deployRunArcade', 'approveSkin', 'purchaseSkin', 'approveRoyal', 'purchaseRoyal',
+  'approveEntry', 'purchaseEntry', 'submitScore', 'settleWinnerWeek', 'approveRolloverEntry',
+  'purchaseRolloverEntry', 'settleEmptyWeekRollover',
 ]);
 
 // Publicly known development keys (anvil/hardhat mnemonic, forge default sender, vm.addr(1..3)).
@@ -15,6 +16,9 @@ export const KNOWN_TEST_ADDRESSES = Object.freeze([
   '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266', '0x70997970C51812dc3A010C7d01b50e0d17dc79C8',
   '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC', '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
   '0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65', '0x9965a49e8a8f3a5D1F5C5bF6f0d6F9B6A1FF0bD8',
+  // Public keys used by the RunArcade test fixtures.
+  '0xe05fcC23807536bEe418f142D19fa0d21BB0cfF7', '0x90ce5c3984fd8e359dcF65A45116D9435d98D492',
+  '0x0376AAc07Ad725E01357B1725B5ceC61aE10473c',
   '0x1804c8AB1F12E6bbf3894d4083f33e07309d1f38', '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf',
   '0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF', '0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69',
 ].map((a) => a.toLowerCase()));
@@ -46,6 +50,9 @@ export function loadConfig(chainId) {
 export function validateConfig(cfg) {
   const errors = []; const missing = [];
   const need = (v, name) => { if (v === null || v === undefined) { missing.push(name); return false; } return true; };
+  const reference = (value, name) => {
+    if (need(value, name) && (typeof value !== 'string' || !value.trim())) errors.push(`${name}: must be a non-empty reference`);
+  };
   const addr = (v, name, { allowForbidden = false } = {}) => {
     if (!need(v, name)) return null;
     if (!isAddress(v)) { errors.push(`${name}: not a 20-byte hex address`); return null; }
@@ -63,6 +70,12 @@ export function validateConfig(cfg) {
   for (const k of Object.keys(cfg)) if (!allowedTop.includes(k)) errors.push(`unknown key ${k}`);
 
   if (need(cfg.rpcEndpoint, 'rpcEndpoint') && !/^https:\/\/[^\s]+$/.test(cfg.rpcEndpoint)) errors.push('rpcEndpoint must be an https URL (no credentials committed; use $RPC_URL)');
+  if (typeof cfg.rpcEndpoint === 'string') {
+    try {
+      const endpoint = new URL(cfg.rpcEndpoint);
+      if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash) errors.push('rpcEndpoint must omit credentials, query and fragment');
+    } catch { errors.push('rpcEndpoint is not a valid URL'); }
+  }
   if (typeof cfg.rpcEndpoint === 'string' && /[?&](key|apikey|token)=|\/v[23]\/[0-9a-f]{24,}/i.test(cfg.rpcEndpoint)) errors.push('rpcEndpoint appears to embed a credential');
   const deployer = addr(cfg.deployer, 'deployer');
 
@@ -72,7 +85,7 @@ export function validateConfig(cfg) {
   } else if (cfg.chainId === 11155111) {
     const t = addr(token.address, 'token.address (requester-designated existing Sepolia test ERC20)');
     if (t && t === MAINNET_IMD.toLowerCase()) errors.push('Sepolia token must not be the mainnet IMD address');
-    need(token.designatedBy, 'token.designatedBy (requester confirmation reference)');
+    reference(token.designatedBy, 'token.designatedBy (requester confirmation reference)');
   }
 
   const roles = cfg.roles || {};
@@ -96,8 +109,8 @@ export function validateConfig(cfg) {
     opSeen.set(n, k);
   }
   const req = cfg.requires || {};
-  for (const k of ['securityAudit', 'infrastructure', 'legalEligibility', 'ipRights']) need(req[k], `requires.${k} (approval evidence reference)`);
-  if (cfg.chainId === 1) need(req.sepoliaRehearsal, 'requires.sepoliaRehearsal (completed Sepolia rehearsal evidence)');
+  for (const k of ['securityAudit', 'infrastructure', 'legalEligibility', 'ipRights']) reference(req[k], `requires.${k} (approval evidence reference)`);
+  if (cfg.chainId === 1) reference(req.sepoliaRehearsal, 'requires.sepoliaRehearsal (completed Sepolia rehearsal evidence)');
   return { errors, missing, ready: errors.length === 0 && missing.length === 0 };
 }
 
@@ -105,12 +118,17 @@ export function validateConfig(cfg) {
 export function validateEvidence(ev) {
   const errors = []; const missing = [];
   if (!ev || ev.schema !== 'peperun.rehearsal-evidence/1') return { errors: ['schema must be peperun.rehearsal-evidence/1'], missing, complete: false };
-  if (ev.chainId !== 11155111 && ev.chainId !== 1) errors.push('chainId must be 11155111 or 1');
+  if (ev.chainId !== 11155111) errors.push('chainId must be 11155111');
+  const seen = new Set();
   for (const s of REHEARSAL_STEPS) {
     const tx = ev.transactions?.[s];
     if (tx === null || tx === undefined) missing.push(`transactions.${s}`);
-    else if (!/^0x[0-9a-fA-F]{64}$/.test(tx)) errors.push(`transactions.${s}: not a 32-byte tx hash`);
+    else if (typeof tx !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(tx)) errors.push(`transactions.${s}: not a 32-byte tx hash`);
+    else {
+      if (seen.has(tx.toLowerCase())) errors.push(`transactions.${s}: duplicate hash`);
+      seen.add(tx.toLowerCase());
+    }
   }
-  if (ev.fromFork === true) errors.push('fork evidence cannot stand for a live network rehearsal');
+  if (ev.fromFork !== false) errors.push('fork evidence cannot stand for a live network rehearsal');
   return { errors, missing, complete: errors.length === 0 && missing.length === 0 };
 }

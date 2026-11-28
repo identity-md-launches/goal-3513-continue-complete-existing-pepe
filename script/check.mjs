@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { rel, findSolc, encodeConstructorArgs, toChecksum, isChecksummed, createAddress, currentRulesHash, sourceRulesHash, MAINNET_IMD, SINK, DEV, SOLC } from './lib.mjs';
 import { loadConfig, validateConfig, validateEvidence, ROLE_KEYS, REHEARSAL_STEPS } from './config.mjs';
-import { maskImmutables, initcode, arcadeArgs } from './deploy.mjs';
+import { maskImmutables, initcode, arcadeArgs, commands } from './deploy.mjs';
+import { verifyRehearsal, PURCHASE, SCORE, SETTLE } from './receipts.mjs';
 import { OUTPUTS } from './build.mjs';
 
 let failed = 0; let passed = 0;
@@ -78,9 +79,23 @@ t('guard reports missing Sepolia rehearsal and token designation', () => {
 });
 t('evidence guard rejects fork evidence and malformed hashes', () => {
   const tx = Object.fromEntries(REHEARSAL_STEPS.map((s) => [s, '0x' + randomBytes(32).toString('hex')]));
-  assert.ok(validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 11155111, transactions: tx }).complete);
+  assert.ok(validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 11155111, fromFork: false, transactions: tx }).complete);
   assert.ok(!validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 11155111, fromFork: true, transactions: tx }).complete);
-  assert.ok(!validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 11155111, transactions: { ...tx, submitScore: '0x12' } }).complete);
+  assert.ok(!validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 11155111, fromFork: false, transactions: { ...tx, submitScore: '0x12' } }).complete);
+});
+t('Sepolia evidence rejects duplicate transaction hashes and wrong chain', () => {
+  const transactions = Object.fromEntries(REHEARSAL_STEPS.map((step) => [step, '0x' + '12'.repeat(32)]));
+  const e = validateEvidence({ schema: 'peperun.rehearsal-evidence/1', chainId: 1, fromFork: false, transactions });
+  assert.ok(e.errors.some((error) => error.includes('duplicate hash')));
+  assert.ok(e.errors.includes('chainId must be 11155111'));
+});
+t('deployment signing commands are valid Bash with guarded initcode', () => {
+  const lines = commands(full(11155111));
+  const shell = spawnSync('bash', ['-n'], { input: lines.join('\n'), encoding: 'utf8' });
+  assert.equal(shell.status, 0, shell.stderr);
+  const sends = lines.filter((line) => line.includes('cast send'));
+  assert.equal(sends.length, 2);
+  assert.ok(sends.every((line) => line.includes('&& cast send') && line.endsWith('--create "$INITCODE"')));
 });
 t('deploy plan is blocked (exit 3) on both chains and never broadcasts', () => {
   for (const id of [11155111, 1]) {
@@ -117,13 +132,32 @@ t('constructor encoding: 5 static address words in declared order', () => {
 });
 t('RunArcade initcode = creation bytecode ++ args; masking hides only immutables', () => {
   const c = full(11155111); const v = rnd(); const code = initcode('RunArcade', c, v);
-  const A = json('deployments/artifacts/RunArcade.json');
+  const A = json('deployments/compiled/RunArcade.json');
   assert.equal(code, A.creationBytecode + arcadeArgs(c, v).slice(2));
-  assert.equal(initcode('RunVerifier', c), json('deployments/artifacts/RunVerifier.json').creationBytecode);
+  assert.equal(initcode('RunVerifier', c), json('deployments/compiled/RunVerifier.json').creationBytecode);
   const refs = A.immutableReferences; const n = Object.values(refs).flat().length; assert.ok(n >= 8, `immutable refs ${n}`);
   const b = Buffer.from(A.runtimeBytecode.slice(2), 'hex'); const { start } = Object.values(refs)[0][0]; b[start] ^= 0xff;
   assert.equal(maskImmutables('0x' + b.toString('hex'), refs), maskImmutables(A.runtimeBytecode, refs));
   b[0] ^= 0xff; assert.notEqual(maskImmutables('0x' + b.toString('hex'), refs), maskImmutables(A.runtimeBytecode, refs));
+});
+
+t('rehearsal rejects successful creation receipts for different bytecode', () => {
+  const cfg = full(11155111);
+  const verifier = rnd();
+  const hash = '0x' + 'ab'.repeat(32);
+  const evidence = { contracts: { RunVerifier: verifier, RunArcade: rnd() }, transactions: { deployRunVerifier: hash } };
+  const tx = { hash, from: cfg.deployer, to: null, input: '0x00' };
+  const receipt = { status: '0x1', transactionHash: hash, to: null, contractAddress: verifier };
+  assert.throws(() => verifyRehearsal(cfg, evidence, { deployRunVerifier: { tx, receipt } }, 100n), /RunVerifier/);
+});
+t('rehearsal wallet signatures match the compiled ABI', () => {
+  const { abi } = json('deployments/compiled/RunArcade.json');
+  const type = (item) => item.type === 'tuple' ? '(' + item.components.map(type).join(',') + ')' : item.type;
+  for (const signature of [PURCHASE, SCORE, SETTLE]) {
+    const name = signature.split('(')[0];
+    const fn = abi.find((item) => item.type === 'function' && item.name === name);
+    assert.equal(signature, `${name}(${fn.inputs.map(type).join(',')})`);
+  }
 });
 
 // ---------------------------------------------------------------- rules hash + artifacts
@@ -132,7 +166,7 @@ t('rules hash recomputed from engine sources = RunVerifier.RULES_HASH = manifest
   assert.equal(json('deployments/manifest.json').rules.rulesHash, r.rulesHash);
 });
 t('artifact ABI: constructor schema, no owner/withdraw/upgrade surface', () => {
-  const A = json('deployments/artifacts/RunArcade.json'); const V = json('deployments/artifacts/RunVerifier.json');
+  const A = json('deployments/compiled/RunArcade.json'); const V = json('deployments/compiled/RunVerifier.json');
   assert.deepEqual(A.constructor.inputs.map((i) => `${i.name}:${i.type}`), ['verifier:address', 'admissionAuthority:address', 'scoreAuthority:address', 'replayVerifier:address', 'token:address']);
   assert.deepEqual(V.constructor.inputs, []);
   for (const art of [A, V]) for (const f of art.abi.filter((x) => x.type === 'function')) assert.ok(!/owner|withdraw|upgrade|pause|setPrice|setFee|rescue|sweep|transferOwnership/i.test(f.name), `suspicious ${f.name}`);
@@ -152,7 +186,7 @@ else {
     const r = spawnSync('forge', ['build', '--offline', '--use', solc.path, '--skip', 'test', '--skip', 'script'], { cwd: rel('.'), encoding: 'utf8' });
     assert.equal(r.status, 0, r.stdout + r.stderr);
     for (const n of ['RunVerifier', 'RunArcade']) {
-      const f = json(`out/${n}.sol/${n}.json`); const a = json(`deployments/artifacts/${n}.json`);
+      const f = json(`out/${n}.sol/${n}.json`); const a = json(`deployments/compiled/${n}.json`);
       assert.equal(f.bytecode.object, a.creationBytecode, `${n} creation`); assert.equal(f.deployedBytecode.object, a.runtimeBytecode, `${n} runtime`);
     }
   });

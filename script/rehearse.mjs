@@ -9,22 +9,31 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { rel, findSolc } from './lib.mjs';
 import { validateEvidence, REHEARSAL_STEPS } from './config.mjs';
-import { gates } from './deploy.mjs';
+import { cast, gates, verifyOnchain } from './deploy.mjs';
+import { verifyRehearsal, APPROVE, PURCHASE, SCORE, SETTLE } from './receipts.mjs';
 
 const report = (o) => { console.log(JSON.stringify({ liveNetworkClaim: false, broadcast: false, ...o }, null, 2)); };
 
+const send = (wallet, address, signature, args = '') =>
+  `cast send --rpc-url "$RPC_URL" --chain 11155111 $${wallet}_WALLET_FLAGS "$${address}" '${signature}'${args ? ' ' + args : ''}`;
+const approve = (action) =>
+  `PRICE=$(cast call --rpc-url "$RPC_URL" "$ARCADE" 'priceOf(uint8)(uint256)' ${action}) && ${send('PLAYER', 'TOKEN', APPROVE, '"$ARCADE" "${PRICE%% *}"')}`;
+const purchase = (action) => send('PLAYER', 'ARCADE', PURCHASE, `"$ADMISSION_${action}" "$ADMISSION_SIG_${action}"`);
+const settle = send('RELAYER', 'ARCADE', SETTLE);
 export const STEP_GUIDE = {
   deployRunVerifier: 'deployer wallet: node script/deploy.mjs plan --chain 11155111, step 1',
-  deployRunArcade: 'deployer wallet: step 2 (constructor rejects shared/invalid roles and code-less tokens)',
-  approveEntry: 'player wallet: cast send $TOKEN "approve(address,uint256)" $ARCADE $(cast call $ARCADE "priceOf(uint8)(uint256)" 1)',
-  purchaseEntry: 'player wallet: purchase(admission, sig) with an admission signed by the admission service (action 1)',
-  approveSkin: 'player wallet: exact approval of priceOf(2)',
-  purchaseSkin: 'player wallet: purchase(...) action 2, sku 1..20',
-  approveRoyal: 'player wallet: exact approval of priceOf(3)',
-  purchaseRoyal: 'player wallet: purchase(...) action 3, sku 21',
-  submitScore: 'any wallet: submitScore(...) with score + replay signatures from the two independent operators',
-  settleWinnerWeek: 'any wallet after the week closes: settle() pays 100% of the pot to the best verified entry',
-  settleEmptyWeekRollover: 'any wallet: settle() of a week with no verified score rolls the pot to the next week',
+  deployRunArcade: 'deployer wallet: run step 2 from the plan, then verify runtime',
+  approveSkin: approve(2),
+  purchaseSkin: purchase('SKIN'),
+  approveRoyal: approve(3),
+  purchaseRoyal: purchase('ROYAL'),
+  approveEntry: approve(1),
+  purchaseEntry: purchase('ENTRY'),
+  submitScore: send('RELAYER', 'ARCADE', SCORE, '"$SCORE" "$SCORE_SIG" "$REPLAY_SIG"'),
+  settleWinnerWeek: settle,
+  approveRolloverEntry: approve(1),
+  purchaseRolloverEntry: purchase('ROLLOVER'),
+  settleEmptyWeekRollover: settle,
 };
 
 function fork() {
@@ -33,9 +42,9 @@ function fork() {
   if (!solc) return report({ mode: 'mainnet-fork', status: 'error', reason: 'pinned solc unavailable' }), 1;
   const r = spawnSync('forge', ['test', '--use', solc.path, '--match-contract', '^RunArcadeForkTest$', '-vv'], { cwd: rel('.'), encoding: 'utf8', env: process.env });
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`;
-  const skipped = /\bskipped\b/i.test(out) && !/0 skipped/.test(out);
-  const status = r.error ? 'error' : r.status === 0 && !skipped ? 'passed' : 'failed';
-  report({ mode: 'mainnet-fork', status, note: 'fork state only: not evidence of Sepolia or mainnet deployment', tail: out.slice(-1500) });
+  const passed = /\[PASS\] testForkPurchasesScoreAndSettlement\(/.test(out);
+  const status = r.error ? 'error' : r.status === 0 && passed ? 'passed' : 'failed';
+  report({ mode: 'mainnet-fork', status, note: 'fork state only: not evidence of Sepolia or mainnet deployment', tail: out.replaceAll(process.env.IMD_FORK_RPC, '[RPC endpoint]').slice(-1500) });
   return status === 'passed' ? 0 : 1;
 }
 
@@ -43,23 +52,42 @@ function sepolia() {
   const path = rel('deployments/evidence/sepolia-rehearsal.json');
   const ev = JSON.parse(readFileSync(path, 'utf8'));
   const e = validateEvidence(ev);
-  const { blockers } = gates(11155111, { rebuild: false });
+  const { cfg, blockers } = gates(11155111, { rebuild: false });
   if (e.errors.length) return report({ mode: 'sepolia', status: 'error', errors: e.errors }), 1;
   if (!e.complete) return report({ mode: 'sepolia', status: 'skipped', reason: 'no receipts supplied', missingEvidence: e.missing, configBlockers: blockers }), 0;
   if (!process.env.RPC_URL) return report({ mode: 'sepolia', status: 'receipts-unverified', reason: 'RPC_URL not set' }), 0;
-  const results = {};
+  if (blockers.length) return report({ mode: 'sepolia', status: 'error', configBlockers: blockers }), 1;
+  const build = spawnSync(process.execPath, [rel('script/build.mjs'), '--check'], { encoding: 'utf8' });
+  if (build.status !== 0) throw new Error('deployment artifacts do not match a fresh build');
+  const runtime = verifyOnchain(cfg, ev.contracts?.RunVerifier, ev.contracts?.RunArcade);
+  const finalized = JSON.parse(cast(['rpc', 'eth_getBlockByNumber', 'finalized', 'false']));
+  if (!finalized?.number) throw new Error('RPC does not report a finalized block');
+  const records = {};
+  let previous;
   for (const s of REHEARSAL_STEPS) {
-    const r = spawnSync('cast', ['receipt', ev.transactions[s], '--json', '--rpc-url', process.env.RPC_URL], { encoding: 'utf8' });
-    if (r.status !== 0) return report({ mode: 'sepolia', status: 'error', step: s, error: r.stderr.trim() }), 1;
-    const rc = JSON.parse(r.stdout);
-    const ok = rc.status === '0x1' || rc.status === 1;
-    const target = (rc.contractAddress || rc.to || '').toLowerCase();
-    const expected = s === 'deployRunVerifier' ? ev.contracts.RunVerifier : s.startsWith('approve') ? null : ev.contracts.RunArcade;
-    results[s] = { tx: ev.transactions[s], block: rc.blockNumber, success: ok, targetMatches: expected ? target === String(expected).toLowerCase() : null };
-    if (!ok || results[s].targetMatches === false) return report({ mode: 'sepolia', status: 'failed', results }), 1;
+    const hash = ev.transactions[s];
+    const receipt = JSON.parse(cast(['rpc', 'eth_getTransactionReceipt', hash]));
+    const tx = JSON.parse(cast(['rpc', 'eth_getTransactionByHash', hash]));
+    if (!receipt || !tx || receipt.blockHash !== tx.blockHash || BigInt(receipt.blockNumber) > BigInt(finalized.number)) {
+      throw new Error(`${s}: missing or unfinalized transaction`);
+    }
+    const block = BigInt(receipt.blockNumber);
+    const index = BigInt(receipt.transactionIndex);
+    if (previous && (block < previous.block || (block === previous.block && index <= previous.index))) {
+      throw new Error(`${s}: transactions are out of order`);
+    }
+    previous = { block, index };
+    records[s] = { receipt, tx };
   }
-  if (process.argv.includes('--write')) writeFileSync(path, JSON.stringify({ ...ev, status: 'verified', receipts: results }, null, 2) + '\n');
-  report({ mode: 'sepolia', status: 'verified', results, liveNetworkClaim: 'sepolia only' });
+  const { RunArcade } = ev.contracts;
+  const unit = BigInt(cast(['call', RunArcade, 'UNIT()(uint256)']).split(/\s/)[0]);
+  verifyRehearsal(cfg, ev, records, unit);
+  const deployBlock = JSON.parse(cast(['rpc', 'eth_getBlockByHash', records.deployRunArcade.receipt.blockHash, 'false']));
+  const genesis = BigInt(cast(['call', RunArcade, 'epochOf(uint256)(uint256)', BigInt(deployBlock.timestamp).toString()]).split(/\s/)[0]);
+  if (BigInt(cast(['call', RunArcade, 'GENESIS_EPOCH()(uint256)']).split(/\s/)[0]) !== genesis) throw new Error('GENESIS_EPOCH mismatch');
+  const receipts = Object.fromEntries(Object.entries(records).map(([step, { receipt }]) => [step, receipt]));
+  if (process.argv.includes('--write')) writeFileSync(path, JSON.stringify({ ...ev, status: 'verified', receipts }, null, 2) + '\n');
+  report({ mode: 'sepolia', status: 'verified', runtime, receipts, liveNetworkClaim: 'sepolia only' });
   return 0;
 }
 
@@ -70,5 +98,5 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     else if (mode === 'sepolia') process.exit(sepolia());
     else if (mode === 'steps') { for (const s of REHEARSAL_STEPS) console.log(`${s}: ${STEP_GUIDE[s]}`); }
     else { console.error('usage: rehearse.mjs fork|sepolia|steps'); process.exit(2); }
-  } catch (err) { report({ mode, status: 'error', error: err.message }); process.exit(1); }
+  } catch (err) { report({ mode, status: 'error', error: process.env.RPC_URL ? err.message.replaceAll(process.env.RPC_URL, '[RPC endpoint]') : err.message }); process.exit(1); }
 }
