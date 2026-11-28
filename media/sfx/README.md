@@ -1,15 +1,20 @@
 # PEPE RUN sound effects
 
-`cues.wav` is a 44.1 kHz, mono, signed 16-bit PCM sprite. `cues.json` maps
-each cue to `[startMs, endMs]`; ends are exclusive. The 80 ms or longer gaps
-between cues are intentional guard intervals for independent playback.
+`cues.wav` is a 22.05 kHz, mono, signed 16-bit PCM sprite; `cues.json` maps each
+cue to `[startMs, endMs]` (end exclusive) with >=80 ms digitally silent guards.
+`manifest.json` describes every cue, the format, licence status and listening record.
 
-The editable, dependency-free synthesis source is `synthesize.js`. It uses
-seeded noise and additive/swept oscillators, so regeneration is deterministic:
+Cues: menu, jump, duck, landing, milestone, revive, death (original seven) plus
+start, best, pause, resume, countdown, click, purchase (purchase/unlock), royal
+(Royal extra-life purchase), jackpot (weekly settlement/win).
+
+Regenerate and validate (ES modules, matching the repository's `"type": "module"`):
 
 ```sh
-node media/sfx/synthesize.js
-node media/sfx/check.js
+node media/sfx/synthesize.mjs
+node media/sfx/check.mjs
 ```
 
-The source is original procedural synthesis; no third-party samples are used.
+`check.js` is the legacy CommonJS check kept for `tools/check.mjs`.
+Original procedural synthesis; no third-party samples. Listening evidence is
+recorded separately from waveform checks in `manifest.json` (currently: not performed).
