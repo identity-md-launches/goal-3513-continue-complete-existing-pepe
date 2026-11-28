@@ -25,10 +25,23 @@ contract RunArcade {
     uint256 public constant WEEK = 604_800;
     uint256 public constant ENTRY_CUTOFF_OFFSET = WEEK - 1_800; // 19:30 UTC Sunday
 
+    /// @dev Mirrors game/replay-codec.mjs and game/engine.mjs for rules peperun-physics/2.
+    ///      A score is floor(distanceMm / 1000), so this intentionally conservative bound is:
+    ///      432,000 ticks * 18,000 mm/s / 60 ticks/s / 1,000 mm/m = 129,600 metres.
+    uint256 public constant RUNTIME_TICK_CAP = 432_000;
+    uint256 public constant ENGINE_MAX_SPEED_MM_PER_SECOND = 18_000;
+    uint256 public constant ENGINE_TICKS_PER_SECOND = 60;
+    uint256 public constant MILLIMETRES_PER_METER = 1_000;
+    uint256 public constant MAX_SCORE_METERS =
+        RUNTIME_TICK_CAP * ENGINE_MAX_SPEED_MM_PER_SECOND / ENGINE_TICKS_PER_SECOND / MILLIMETRES_PER_METER;
+
     // ---------------------------------------------------------------- immutables
     IArcadeToken public immutable IMD;
     RunVerifier public immutable VERIFIER;
-    address public immutable ADMISSION_AUTHORITY; // signs admissions and (as first signer) scores
+    /// @notice The only rules hash accepted by this deployed ledger.
+    bytes32 public immutable RULES_HASH;
+    address public immutable ADMISSION_AUTHORITY; // signs purchase admissions only
+    address public immutable SCORE_AUTHORITY; // independent first score signer
     address public immutable REPLAY_VERIFIER; // independent second score signer
     uint256 public immutable UNIT; // 10 ** IMD.decimals()
     uint256 public immutable GENESIS_EPOCH;
@@ -89,8 +102,10 @@ contract RunArcade {
     error TokenTransferFailed();
     error TokenSupplyChanged();
     error InvalidToken();
+    error RulesHashMismatch();
     error UnknownEntry();
     error ScoreMismatch();
+    error ScoreTooHigh();
     error AlreadyScored();
     error ScoreAfterClose();
     error WeekOpen();
@@ -103,13 +118,22 @@ contract RunArcade {
         _lock = 1;
     }
 
-    constructor(RunVerifier verifier, address admissionAuthority, address replayVerifier, IArcadeToken token) {
+    constructor(
+        RunVerifier verifier,
+        address admissionAuthority,
+        address scoreAuthority,
+        address replayVerifier,
+        IArcadeToken token
+    ) {
         if (
-            address(verifier).code.length == 0 || admissionAuthority == address(0) || replayVerifier == address(0)
-                || admissionAuthority == replayVerifier || admissionAuthority == DEV || replayVerifier == DEV
+            address(verifier).code.length == 0 || !_validSigner(admissionAuthority) || !_validSigner(scoreAuthority)
+                || !_validSigner(replayVerifier) || admissionAuthority == scoreAuthority
+                || admissionAuthority == replayVerifier || scoreAuthority == replayVerifier
         ) revert InvalidRoles();
         VERIFIER = verifier;
+        RULES_HASH = verifier.RULES_HASH();
         ADMISSION_AUTHORITY = admissionAuthority;
+        SCORE_AUTHORITY = scoreAuthority;
         REPLAY_VERIFIER = replayVerifier;
         if ((block.chainid == 1 && address(token) != MAINNET_IMD) || address(token).code.length == 0) {
             revert InvalidToken();
@@ -182,6 +206,7 @@ contract RunArcade {
         if (a.epoch != epoch) revert WrongEpoch();
         if (a.action != ACTION_SKIN && block.timestamp >= entryCutoff(epoch)) revert EntriesClosed();
         if (nonceUsed[a.wallet][a.nonce]) revert NonceUsed();
+        if (a.rulesHash != RULES_HASH) revert RulesHashMismatch();
         VERIFIER.verifyAdmission(a, ADMISSION_AUTHORITY, signature);
         nonceUsed[a.wallet][a.nonce] = true;
 
@@ -258,7 +283,7 @@ contract RunArcade {
     /// @notice Record a doubly-signed score for a recorded entry. Anyone may relay it.
     function submitScore(
         RunVerifier.Score calldata s,
-        bytes calldata authoritySignature,
+        bytes calldata scoreAuthoritySignature,
         bytes calldata replaySignature
     ) external nonReentrant {
         uint256 entryId = uint256(s.sessionId);
@@ -270,7 +295,8 @@ contract RunArcade {
                 || s.rulesHash != e.rulesHash
         ) revert ScoreMismatch();
         if (block.timestamp >= epochEnd(e.epoch)) revert ScoreAfterClose();
-        VERIFIER.verifyScore(s, ADMISSION_AUTHORITY, REPLAY_VERIFIER, authoritySignature, replaySignature);
+        if (s.distanceMeters > MAX_SCORE_METERS) revert ScoreTooHigh();
+        VERIFIER.verifyScore(s, SCORE_AUTHORITY, REPLAY_VERIFIER, scoreAuthoritySignature, replaySignature);
         e.scored = true;
 
         Week storage w = _weeks[e.epoch];
@@ -307,10 +333,12 @@ contract RunArcade {
         if (amount != 0) {
             uint256 bal0 = IMD.balanceOf(address(this));
             uint256 win0 = IMD.balanceOf(winner);
+            uint256 supply0 = IMD.totalSupply();
             _call(abi.encodeCall(IArcadeToken.transfer, (winner, amount)));
             if (IMD.balanceOf(address(this)) + amount != bal0 || IMD.balanceOf(winner) != win0 + amount) {
                 revert TokenTransferFailed();
             }
+            if (IMD.totalSupply() != supply0) revert TokenSupplyChanged();
         }
     }
 
@@ -330,5 +358,10 @@ contract RunArcade {
         if (!ok || (ret.length != 0 && (ret.length != 32 || abi.decode(ret, (uint256)) != 1))) {
             revert TokenTransferFailed();
         }
+    }
+
+    /// @dev RunVerifier uses ecrecover and does not implement contract-wallet signatures.
+    function _validSigner(address signer) private view returns (bool) {
+        return signer != address(0) && signer != SINK && signer != DEV && signer.code.length == 0;
     }
 }
