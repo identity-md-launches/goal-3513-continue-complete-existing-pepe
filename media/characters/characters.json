@@ -6,7 +6,7 @@
     "width": 512,
     "height": 1408,
     "format": "PNG RGBA8, transparent background, alpha 0 or 255 only",
-    "sha256": "2e449de92b7e4c0537e69f47858f202eb579e330d9d00ad9f45f58d1762f4cf5"
+    "sha256": "9724d2db5417401b0c540550b8217294fbf4616a997ac8a31ab7068fec96b4a0"
   },
   "cell": {
     "w": 64,
@@ -185,6 +185,267 @@
       "loop": false,
       "hold": true,
       "note": "Shown while vertical velocity is downward (vy >= 0) until landing, then run-1."
+    }
+  },
+  "effects": {
+    "image": {
+      "file": "character-effects.png",
+      "width": 384,
+      "height": 64,
+      "format": "PNG RGBA8, transparent background, alpha 0 or 255 only",
+      "sha256": "dccec00d21fbf8d385f3557667847511f4a162037aea2850e58eb19a0dfd2fec"
+    },
+    "cell": {
+      "w": 64,
+      "h": 64,
+      "gutterPx": 1
+    },
+    "columns": [
+      {
+        "col": 0,
+        "name": "hit-1",
+        "rect": {
+          "x": 0,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      },
+      {
+        "col": 1,
+        "name": "hit-2",
+        "rect": {
+          "x": 64,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      },
+      {
+        "col": 2,
+        "name": "death-1",
+        "rect": {
+          "x": 128,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      },
+      {
+        "col": 3,
+        "name": "death-2",
+        "rect": {
+          "x": 192,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      },
+      {
+        "col": 4,
+        "name": "revive-1",
+        "rect": {
+          "x": 256,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      },
+      {
+        "col": 5,
+        "name": "revive-2",
+        "rect": {
+          "x": 320,
+          "y": 0,
+          "w": 64,
+          "h": 64
+        }
+      }
+    ],
+    "animations": {
+      "hit": {
+        "columns": [
+          0,
+          1
+        ],
+        "frameMs": [
+          70,
+          90
+        ],
+        "loop": false,
+        "overlay": true,
+        "note": "Play at the collision point; it does not alter player collision."
+      },
+      "death": {
+        "columns": [
+          2,
+          3
+        ],
+        "frameMs": [
+          160,
+          420
+        ],
+        "loop": false,
+        "overlay": true,
+        "note": "Play once when a verified run ends; it does not alter score or collision."
+      },
+      "revive": {
+        "columns": [
+          4,
+          5
+        ],
+        "frameMs": [
+          110,
+          260
+        ],
+        "loop": false,
+        "overlay": true,
+        "note": "Play only for the single weekly Royal extra life; it grants no skin ownership."
+      }
+    },
+    "anchor": {
+      "x": 32,
+      "y": 60,
+      "meaning": "Overlay origin. Effects are cosmetic and must never be used as collision geometry."
+    }
+  },
+  "shop": {
+    "image": {
+      "file": "characters-shop.png",
+      "width": 64,
+      "height": 704,
+      "format": "PNG RGBA8, alpha 0 or 255 only",
+      "sha256": "f229559104a364f9dfcccf0f8364cd85eece37e9cebcf9c48790e4c2f94362dc"
+    },
+    "cell": {
+      "w": 32,
+      "h": 32
+    },
+    "columns": [
+      {
+        "col": 0,
+        "name": "owned"
+      },
+      {
+        "col": 1,
+        "name": "locked"
+      }
+    ],
+    "rows": [
+      {
+        "row": 0,
+        "skinId": "classic",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 1,
+        "skinId": "ninja",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 2,
+        "skinId": "cyber",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 3,
+        "skinId": "illuminati",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 4,
+        "skinId": "dragon",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 5,
+        "skinId": "pirate",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 6,
+        "skinId": "astronaut",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 7,
+        "skinId": "viking",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 8,
+        "skinId": "wizard",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 9,
+        "skinId": "punk",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 10,
+        "skinId": "zombie",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 11,
+        "skinId": "pharaoh",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 12,
+        "skinId": "knight",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 13,
+        "skinId": "robot",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 14,
+        "skinId": "skater",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 15,
+        "skinId": "magma",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 16,
+        "skinId": "frost",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 17,
+        "skinId": "phantom",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 18,
+        "skinId": "diamond",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 19,
+        "skinId": "tycoon",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 20,
+        "skinId": "samurai",
+        "sourceFrame": "run-1"
+      },
+      {
+        "row": 21,
+        "skinId": "royal",
+        "sourceFrame": "run-1"
+      }
+    ],
+    "treatments": {
+      "owned": "Full-color thumbnail with a lime check marker. Display only; it does not grant a skin.",
+      "locked": "Dimmed thumbnail with a lock overlay. Display only; actual ownership must come from the chain/indexed entitlement."
     }
   },
   "hitboxes": {
@@ -1839,11 +2100,15 @@
       "source/rig.mjs",
       "source/render.mjs",
       "source/skins.mjs",
+      "source/effects.mjs",
+      "source/shop.mjs",
       "source/build.mjs",
       "source/png.mjs"
     ],
     "build": "node media/characters/source/build.mjs",
     "check": "node media/characters/check.mjs",
-    "generator": "node v24.18.0"
+    "generator": "node v24.21.0",
+    "recovery": "Recovered from the imported editable character source after previous child 16ded40b-e21e-4b37-aeba-3049166e43dd was blocked with node create_image: runtime_error and delivered no commit. No new image order was placed; this does not mark that blocked child complete.",
+    "rightsOutstanding": "Project ownership and use of the PEPE RUN name/maskot remain subject to the legal eligibility and intellectual-property review before paid play."
   }
 }

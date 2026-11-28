@@ -9,6 +9,8 @@ import { encodePNG } from './png.mjs';
 import { ANCHOR, CELL, COLS, COLUMNS, hex2rgb } from './rig.mjs';
 import { renderCell } from './render.mjs';
 import { PERK, SKINS } from './skins.mjs';
+import { composeEffects, EFFECT_ANIMATIONS, EFFECT_COLUMNS, EFFECT_H, EFFECT_W, renderEffects } from './effects.mjs';
+import { composeShop, SHOP_CELL, SHOP_COLUMNS } from './shop.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const OUT = join(HERE, '..');
@@ -104,6 +106,10 @@ export function atlasJSON(cells, pngBytes) {
   const hit = computeHitboxes(cells);
   const sha = createHash('sha256').update(pngBytes).digest('hex');
   const frameRect = (row, col) => ({ x: col * CELL, y: row * CELL, w: CELL, h: CELL });
+  const effects = composeEffects(renderEffects());
+  const effectsPNG = encodePNG(EFFECT_W, EFFECT_H, effects, { Title: 'PEPE RUN character effects', Software: 'media/characters/source/build.mjs' });
+  const shop = composeShop(cells);
+  const shopPNG = encodePNG(shop.width, shop.height, shop.rgba, { Title: 'PEPE RUN shop thumbnails', Software: 'media/characters/source/build.mjs' });
   return {
     schema: 'peperun.character-atlas/1',
     title: 'PEPE RUN character atlas',
@@ -117,6 +123,20 @@ export function atlasJSON(cells, pngBytes) {
     },
     columns: COLUMNS.map((c) => ({ col: c.col, name: c.name, animation: c.animation, contact: c.contact, rect: { x: c.col * CELL, y: 0, w: CELL, h: CELL }, bobPx: c.pose.b })),
     animations: ANIMATIONS,
+    effects: {
+      image: { file: 'character-effects.png', width: EFFECT_W, height: EFFECT_H, format: 'PNG RGBA8, transparent background, alpha 0 or 255 only', sha256: createHash('sha256').update(effectsPNG).digest('hex') },
+      cell: { w: CELL, h: CELL, gutterPx: RULES.gutter },
+      columns: EFFECT_COLUMNS.map((c) => ({ ...c, rect: { x: c.col * CELL, y: 0, w: CELL, h: CELL } })),
+      animations: EFFECT_ANIMATIONS,
+      anchor: { x: ANCHOR.x, y: ANCHOR.y, meaning: 'Overlay origin. Effects are cosmetic and must never be used as collision geometry.' },
+    },
+    shop: {
+      image: { file: 'characters-shop.png', width: shop.width, height: shop.height, format: 'PNG RGBA8, alpha 0 or 255 only', sha256: createHash('sha256').update(shopPNG).digest('hex') },
+      cell: { w: SHOP_CELL, h: SHOP_CELL },
+      columns: SHOP_COLUMNS,
+      rows: SKINS.map((s, row) => ({ row, skinId: s.id, sourceFrame: 'run-1' })),
+      treatments: { owned: 'Full-color thumbnail with a lime check marker. Display only; it does not grant a skin.', locked: 'Dimmed thumbnail with a lock overlay. Display only; actual ownership must come from the chain/indexed entitlement.' },
+    },
     hitboxes: {
       note: 'Identical for every skin (the body silhouette is shared; check.mjs proves it). Rectangles are cell pixels; fromAnchor is relative to the foot anchor. Cosmetics (capes, crowns, tails, hats) never collide.',
       ...hit,
@@ -141,10 +161,12 @@ export function atlasJSON(cells, pngBytes) {
     },
     provenance: {
       method: 'Procedural pixel art: every pixel is computed by the editable source in media/characters/source (shared rig + per-skin palettes, details and cosmetics). No randomness; output is deterministic.',
-      source: ['source/rig.mjs', 'source/render.mjs', 'source/skins.mjs', 'source/build.mjs', 'source/png.mjs'],
+      source: ['source/rig.mjs', 'source/render.mjs', 'source/skins.mjs', 'source/effects.mjs', 'source/shop.mjs', 'source/build.mjs', 'source/png.mjs'],
       build: 'node media/characters/source/build.mjs',
       check: 'node media/characters/check.mjs',
       generator: `node ${process.version}`,
+      recovery: 'Recovered from the imported editable character source after previous child 16ded40b-e21e-4b37-aeba-3049166e43dd was blocked with node create_image: runtime_error and delivered no commit. No new image order was placed; this does not mark that blocked child complete.',
+      rightsOutstanding: 'Project ownership and use of the PEPE RUN name/maskot remain subject to the legal eligibility and intellectual-property review before paid play.',
     },
   };
 }
@@ -159,10 +181,15 @@ function main() {
     return;
   }
   const png = encodePNG(ATLAS_W, ATLAS_H, rgba, { Title: 'PEPE RUN characters', Software: 'media/characters/source/build.mjs' });
+  const effects = encodePNG(EFFECT_W, EFFECT_H, composeEffects(renderEffects()), { Title: 'PEPE RUN character effects', Software: 'media/characters/source/build.mjs' });
+  const shop = composeShop(cells);
+  const shopPNG = encodePNG(shop.width, shop.height, shop.rgba, { Title: 'PEPE RUN shop thumbnails', Software: 'media/characters/source/build.mjs' });
   writeFileSync(join(OUT, 'characters.png'), png);
+  writeFileSync(join(OUT, 'character-effects.png'), effects);
+  writeFileSync(join(OUT, 'characters-shop.png'), shopPNG);
   writeFileSync(join(OUT, 'characters.json'), JSON.stringify(atlasJSON(cells, png), null, 2) + '\n');
   writeFileSync(join(OUT, 'characters-preview.png'), previewPNG(rgba, [...Array(ROWS).keys()], 2));
-  console.log(`wrote characters.png ${ATLAS_W}x${ATLAS_H} (${png.length} bytes), characters.json, characters-preview.png`);
+  console.log(`wrote characters.png ${ATLAS_W}x${ATLAS_H} (${png.length} bytes), character-effects.png, characters-shop.png, characters.json, characters-preview.png`);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) main();

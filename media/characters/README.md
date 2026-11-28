@@ -5,6 +5,8 @@
 | `characters.png` | The production atlas: 512×1408 RGBA PNG, transparent, 8 columns × 22 rows of 64×64 cells. |
 | `characters.json` | Atlas metadata: skin ids/names/rows/tiers, per-frame rectangles, column names, animation timing, foot anchor, hitboxes, cosmetic rules, sha256 of the PNG, license and provenance. |
 | `characters-preview.png` | A 2× review sheet on a dark background with the cell grid and ground line. Not for the game. |
+| `character-effects.png` | A 6×1 overlay sheet: two frames each for hit, death and revive. It is cosmetic only and has no collision geometry. |
+| `characters-shop.png` | A 2×22, 32 px thumbnail sheet. Each skin has a full-colour `owned` treatment and dimmed, lock-overlay `locked` treatment. Display state never grants ownership. |
 | `source/` | Editable source. Every pixel is generated from it (`rig.mjs`, `render.mjs`, `skins.mjs`, `build.mjs`, `png.mjs`). |
 | `check.mjs` | Verifier. Exits 0 only if every check below passes. |
 
@@ -24,6 +26,8 @@ node media/characters/check.mjs          # verify (exit 0 = pass)
 - **Foot anchor:** `(32, 60)` in every cell, which is the ground line. Grounded frames end on row 59. Draw the cell at `playerX - 32, playerY - 60`. Jump frames use the same anchor.
 - **Timing:** run 4 × 90 ms at base speed. Divide by `speed / baseSpeed` and clamp to at least 45 ms. Duck is 2 × 110 ms. Jump rise and jump fall are each held while `vy < 0` / `vy >= 0`.
 - **Hitboxes** (`hitboxes` in the JSON) are the same for every skin: one rectangle per animation, inset from the shared body silhouette. Capes, crowns, hats, tails, wings and wisps are cosmetic and never collide.
+- **Effects:** `effects.animations` supplies hit (2×70/90 ms), death (2×160/420 ms) and revive (2×110/260 ms) overlays. Effects remain outside the player sprite's collision contract. Revive is presentation for Royal's one nonstacking weekly life only; it is not a skin or token grant.
+- **Shop thumbnails:** `shop.rows` maps each immutable skin ID to the `run-1` thumbnail. Renderers must choose `owned` only from a real indexed entitlement; the atlas itself conveys no entitlement.
 
 ## Art rules the source enforces
 
@@ -41,3 +45,7 @@ node media/characters/check.mjs          # verify (exit 0 = pass)
 ## License / provenance
 
 This is original procedural pixel art written for PEPE RUN. It uses no external images, sprite sheets, fonts or AI-generated images. The mascot is an original frog character drawn for this game; it does not copy any existing character artwork. The license field (`LicenseRef-PEPE-RUN-Project-Asset`) is for the project owner to set. Clearing the "Pepe" name belongs to the legal/eligibility review the project brief already requires.
+
+## Recovery record
+
+The previous purchased child `16ded40b-e21e-4b37-aeba-3049166e43dd` was blocked by `node create_image: runtime_error` and supplied no delivered commit. This pack was recovered by extending the editable generator already imported on this trunk; no image order was placed and this record does not mark the blocked child complete. Project ownership and use of the PEPE RUN/"Pepe" name remain unresolved until the requested intellectual-property and legal-eligibility review is complete; paid play must stay unavailable until then.

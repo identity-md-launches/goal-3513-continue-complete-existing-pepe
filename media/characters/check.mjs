@@ -2,12 +2,14 @@
 // Verifies media/characters/characters.png + characters.json against the brief and the editable source.
 // Usage: node media/characters/check.mjs     (exit 0 = all checks pass)
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { decodePNG } from './source/png.mjs';
+import { decodePNG, encodePNG } from './source/png.mjs';
 import { ANCHOR, CELL, COLS, COLUMNS, hex2rgb } from './source/rig.mjs';
-import { ANIMATIONS, ATLAS_H, ATLAS_W, RULES, ROWS, computeHitboxes, renderAll } from './source/build.mjs';
+import { ANIMATIONS, ATLAS_H, ATLAS_W, RULES, ROWS, composeAtlas, computeHitboxes, renderAll } from './source/build.mjs';
+import { composeEffects, EFFECT_ANIMATIONS, EFFECT_COLUMNS, EFFECT_H, EFFECT_W, renderEffects } from './source/effects.mjs';
+import { composeShop, SHOP_CELL, SHOP_COLUMNS } from './source/shop.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const results = [];
@@ -62,6 +64,8 @@ for (let r = 0; r < ROWS; r++)
     }
   }
 check('characters.png equals a fresh render of media/characters/source (deterministic)', diff === 0 && ROWS === EXPECT_ROWS, `differing px=${diff}`);
+const regeneratedPNG = encodePNG(ATLAS_W, ATLAS_H, composeAtlas(cells), { Title: 'PEPE RUN characters', Software: 'media/characters/source/build.mjs' });
+check('characters.png is byte-for-byte reproducible offline from editable source', pngBytes.equals(regeneratedPNG), `source bytes=${regeneratedPNG.length} delivered bytes=${pngBytes.length}`);
 
 // ---- 4. JSON rows, ids, names, rectangles, timing
 const ids = json.skins.map((s) => s.id);
@@ -192,6 +196,80 @@ royal.layer.forEach((l, i) => {
   if (l === 'back' && royal.tag[i] === 'fabric') cape++;
 });
 check('royal row has a gold crown and a cape', gold >= 12 && cape >= 80, `crownGoldPx=${gold} capePx=${cape}`);
+
+// ---- 10. decoded collision alignment: metadata rectangles must be visibly placed on the shared body
+const decodedBounds = (row, col) => {
+  let x0 = 64, y0 = 64, x1 = -1, y1 = -1, n = 0;
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) if (px(col * 64 + x, row * 64 + y)[3]) {
+    x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); n++;
+  }
+  return { x0, y0, x1, y1, n };
+};
+const collisionBad = [];
+for (let row = 0; row < ROWS; row++) for (const [animation, spec] of Object.entries(ANIMATIONS)) {
+  const h = json.hitboxes[animation];
+  const bounds = spec.columns.map((col) => decodedBounds(row, col));
+  const union = { x0: Math.min(...bounds.map((b) => b.x0)), y0: Math.min(...bounds.map((b) => b.y0)), x1: Math.max(...bounds.map((b) => b.x1)), y1: Math.max(...bounds.map((b) => b.y1)) };
+  const coverages = spec.columns.map((col) => {
+    let covered = 0;
+    for (let y = h.y; y < h.y + h.h; y++) for (let x = h.x; x < h.x + h.w; x++) if (px(col * 64 + x, row * 64 + y)[3]) covered++;
+    return covered;
+  });
+  if (h.x < union.x0 || h.y < union.y0 || h.x + h.w - 1 > union.x1 || h.y + h.h - 1 > union.y1 || Math.min(...coverages) < h.w * 3) collisionBad.push(`${row}/${animation}:${Math.min(...coverages)}/${h.w * h.h}`);
+}
+check('decoded visible collision alignment: every shared animation hitbox is inside the decoded animation union and has visible coverage in every pose', collisionBad.length === 0, collisionBad.slice(0, 5).join(' '));
+
+// ---- 11. hit/death/revive effect sheet: separate cosmetic overlays, deterministic and transparent
+const effectsBytes = readFileSync(join(HERE, 'character-effects.png'));
+const effectsImg = decodePNG(effectsBytes);
+const effectsPx = (x, y) => effectsImg.data[(y * effectsImg.width + x) * 4 + 3];
+let effectsBadAlpha = 0, effectsGutter = 0, effectMin = Infinity;
+for (let i = 3; i < effectsImg.data.length; i += 4) if (effectsImg.data[i] !== 0 && effectsImg.data[i] !== 255) effectsBadAlpha++;
+for (let c = 0; c < EFFECT_COLUMNS.length; c++) {
+  let n = 0;
+  for (let y = 0; y < CELL; y++) for (let x = 0; x < CELL; x++) if (effectsPx(c * CELL + x, y)) {
+    n++;
+    if (x < 1 || y < 1 || x > CELL - 2 || y > CELL - 2) effectsGutter++;
+  }
+  effectMin = Math.min(effectMin, n);
+}
+const expectedEffects = composeEffects(renderEffects());
+const effectDiff = expectedEffects.reduce((n, v, i) => n + (v !== effectsImg.data[i] ? 1 : 0), 0);
+const effectMeta = json.effects || {};
+const effectAnimOK = JSON.stringify(effectMeta.animations) === JSON.stringify(EFFECT_ANIMATIONS) && JSON.stringify(effectMeta.columns?.map(({ col, name }) => ({ col, name }))) === JSON.stringify(EFFECT_COLUMNS);
+check('effect PNG is a six-frame 384x64 RGBA sheet with crisp alpha, gutters and visible frames', effectsImg.width === EFFECT_W && effectsImg.height === EFFECT_H && effectsBadAlpha === 0 && effectsGutter === 0 && effectMin >= 20, `${effectsImg.width}x${effectsImg.height}; min=${effectMin}; alpha=${effectsBadAlpha}; gutter=${effectsGutter}`);
+check('hit/death/revive metadata has exact frames, timings and cosmetic-only anchor', effectAnimOK && effectMeta.anchor?.x === ANCHOR.x && effectMeta.anchor?.y === ANCHOR.y && /never be used as collision/i.test(effectMeta.anchor?.meaning || ''), 'effects animations/anchor');
+check('effect PNG sha256 and editable-source regeneration match exactly', effectMeta.image?.sha256 === createHash('sha256').update(effectsBytes).digest('hex') && effectDiff === 0, `differing RGBA bytes=${effectDiff}`);
+
+// ---- 12. shop thumbnail sheet: all skins, real display-only owned/locked treatments
+const shopBytes = readFileSync(join(HERE, 'characters-shop.png'));
+const shopImg = decodePNG(shopBytes);
+const expectedShop = composeShop(cells);
+let shopBadAlpha = 0, shopOwned = 0, shopLocked = 0, shopDiff = 0;
+for (let i = 3; i < shopImg.data.length; i += 4) if (shopImg.data[i] !== 0 && shopImg.data[i] !== 255) shopBadAlpha++;
+for (let skin = 0; skin < ROWS; skin++) for (let y = 0; y < SHOP_CELL; y++) for (let x = 0; x < SHOP_CELL; x++) {
+  const oi = ((skin * SHOP_CELL + y) * shopImg.width + x) * 4;
+  const li = ((skin * SHOP_CELL + y) * shopImg.width + SHOP_CELL + x) * 4;
+  if (shopImg.data[oi + 3]) shopOwned++;
+  if (shopImg.data[li + 3]) shopLocked++;
+}
+for (let i = 0; i < expectedShop.rgba.length; i++) if (expectedShop.rgba[i] !== shopImg.data[i]) shopDiff++;
+const shopMeta = json.shop || {};
+const shopRowsOK = Array.isArray(shopMeta.rows) && shopMeta.rows.length === ROWS && shopMeta.rows.every((v, i) => v.row === i && v.skinId === ids[i] && v.sourceFrame === 'run-1');
+check('shop PNG is a 2x22 sheet with visible owned and locked treatments and crisp alpha', shopImg.width === expectedShop.width && shopImg.height === expectedShop.height && shopBadAlpha === 0 && shopOwned >= ROWS * 40 && shopLocked >= ROWS * 40, `${shopImg.width}x${shopImg.height}; owned=${shopOwned}; locked=${shopLocked}; alpha=${shopBadAlpha}`);
+check('shop metadata preserves the 22 skin IDs, owned/locked display-only contract and source frame', shopRowsOK && JSON.stringify(shopMeta.columns) === JSON.stringify(SHOP_COLUMNS) && /does not grant/i.test(shopMeta.treatments?.owned || '') && /actual ownership/i.test(shopMeta.treatments?.locked || ''), 'shop rows/treatments');
+check('shop PNG sha256 and editable-source regeneration match exactly', shopMeta.image?.sha256 === createHash('sha256').update(shopBytes).digest('hex') && shopDiff === 0, `differing RGBA bytes=${shopDiff}`);
+
+// ---- 13. recovery disclosure and compact, fully offline source pack
+function treeBytes(path) {
+  let n = 0;
+  for (const ent of readdirSync(path, { withFileTypes: true })) n += ent.isDirectory() ? treeBytes(join(path, ent.name)) : statSync(join(path, ent.name)).size;
+  return n;
+}
+const packBytes = treeBytes(HERE);
+const recovery = json.provenance?.recovery || '';
+check('recovery, no-new-order and outstanding-rights provenance is explicitly recorded', /16ded40b-e21e-4b37-aeba-3049166e43dd/.test(recovery) && /No new image order/i.test(recovery) && /does not mark.*complete/i.test(recovery) && /legal eligibility/i.test(json.provenance?.rightsOutstanding || ''), 'recovery/right status');
+check('entire editable character pack stays under 650 KiB and has no network/runtime dependency', packBytes < 650 * 1024 && json.provenance?.build === 'node media/characters/source/build.mjs' && !JSON.stringify(json.provenance).match(/https?:\/\//), `${packBytes} bytes`);
 
 // ---- report
 let fail = 0;
