@@ -1,14 +1,19 @@
 import { randomBytes as nodeRandomBytes, createHash } from 'node:crypto';
-import { canonicalJSON } from '../store/index.mjs';
-import { ACTION, canEnter, epochOf, epochWindow } from '../protocol/schedule.mjs';
-import { admissionDigest, documentHash, isHex, seedCommitment } from '../protocol/hashing.mjs';
+import { MAX_RUN_TICKS, TICK_RATE } from '../../game/engine.mjs';
+import { ACTION, epochOf, epochWindow } from '../protocol/schedule.mjs';
+import { admissionDigest, canonicalJSON, documentHash, isHex, keccak256, seedCommitment } from '../protocol/hashing.mjs';
 import { signAdmission } from '../protocol/signer.mjs';
 import { recoverAddress, personalMessageDigest } from './secp256k1.mjs';
-import { AdmissionStore, AdmissionStoreError } from './store.mjs';
+import { AdmissionStore } from './store.mjs';
+import { isSeedEnvelope } from './custody.mjs';
 
 export const CHAIN_ID = 1;
 export const DEFAULT_CHALLENGE_TTL_S = 300;
 export const DEFAULT_QUOTE_TTL_S = 120;
+export const MIN_FINALITY_WINDOW_S = 1200;
+export const MIN_PLAY_WINDOW_S = Math.ceil(MAX_RUN_TICKS / TICK_RATE);
+const TOKEN = /^[0-9a-f]{64}$/;
+const CHALLENGE = /^[0-9a-f]{32}$/;
 
 export class AdmissionError extends Error {
   constructor(code, message = code) { super(message); this.name = 'AdmissionError'; this.code = code; }
@@ -17,7 +22,6 @@ const fail = (code, message) => { throw new AdmissionError(code, message); };
 const uint = (v, name) => { if (!Number.isSafeInteger(v) || v < 0) fail('INVALID_ARGUMENT', name); return v; };
 const h32 = (v, name) => { if (!isHex(v, 32)) fail('INVALID_POLICY', name); return v.toLowerCase(); };
 const address = (v, name = 'wallet') => { if (!isHex(v, 20)) fail('INVALID_ARGUMENT', name); return v.toLowerCase(); };
-const opaque = (bytes) => Buffer.from(bytes).toString('hex');
 const sha256 = (v) => `0x${createHash('sha256').update(v).digest('hex')}`;
 const policyFail = (message) => fail('POLICY_UNAVAILABLE', message);
 
@@ -47,10 +51,11 @@ export function validateProvisionedPolicy(policy, now) {
   if (!Array.isArray(policy.allowedOrigins) || !policy.allowedOrigins.length) policyFail('allowedOrigins');
   const origins = [...new Set(policy.allowedOrigins.map(originOf))]; if (origins.length !== policy.allowedOrigins.length) policyFail('duplicate origin');
   if (!Array.isArray(policy.jurisdictions) || !policy.jurisdictions.length || !policy.jurisdictions.every(x => typeof x === 'string' && /^[A-Z]{2}(-[A-Z0-9]{1,8})?$/.test(x))) policyFail('jurisdictions');
-  if (!policy.eligibility || policy.eligibility.minAge < 18 || !Array.isArray(policy.eligibility.requiredAssessments) ||
+  if (!policy.eligibility || !Number.isSafeInteger(policy.eligibility.minAge) || policy.eligibility.minAge < 18 || !Array.isArray(policy.eligibility.requiredAssessments) ||
       !['age', 'location', 'sanctions'].every(x => policy.eligibility.requiredAssessments.includes(x))) policyFail('eligibility');
   h32(policy.termsHash, 'termsHash'); h32(policy.privacyHash, 'privacyHash');
   currentApproval(policy.pepeRightsEvidence, 'pepeRightsEvidence', now);
+  currentApproval(policy.legalApproval, 'legalApproval', now);
   currentApproval(policy.securityApproval, 'securityApproval', now);
   if (!policy.royal || policy.royal.samePaidRanking !== true || policy.royal.expiresWeekly !== true) policyFail('royal disclosure');
   h32(policy.royal.advantageDisclosureHash, 'royal.advantageDisclosureHash');
@@ -61,151 +66,343 @@ export function validateProvisionedPolicy(policy, now) {
 
 /** Exact personal_sign message. Clients must show this string byte-for-byte to the wallet. */
 export function challengeMessage(c) {
-  return `${new URL(c.origin).host} wants you to sign in with your Ethereum account:\n${c.wallet}\n\nSign in to PEPE RUN paid admission. This proof does not authorize a transaction.\n\nURI: ${c.origin}\nVersion: 1\nChain ID: 1\nNonce: ${c.nonce}\nIssued At: ${new Date(c.issuedAt * 1000).toISOString()}\nExpiration Time: ${new Date(c.expiry * 1000).toISOString()}\nResources:\n- urn:pepe-run:action:${c.action}\n- urn:pepe-run:sku:${c.sku}\n- urn:pepe-run:challenge:${c.id}`;
+  const digits = c.wallet.slice(2).toLowerCase();
+  const checksum = keccak256(Buffer.from(digits)).slice(2);
+  const wallet = '0x' + Array.from(digits, (digit, i) =>
+    parseInt(checksum[i], 16) >= 8 ? digit.toUpperCase() : digit).join('');
+  return `${new URL(c.origin).host} wants you to sign in with your Ethereum account:\n${wallet}\n\nSign in to PEPE RUN paid admission. This proof does not authorize a transaction.\n\nURI: ${c.origin}\nVersion: 1\nChain ID: ${c.chainId}\nNonce: ${c.nonce}\nIssued At: ${new Date(c.issuedAt * 1000).toISOString()}\nExpiration Time: ${new Date(c.expiry * 1000).toISOString()}\nResources:\n- urn:pepe-run:action:${c.action}\n- urn:pepe-run:sku:${c.sku}\n- urn:pepe-run:challenge:${c.id}`;
 }
 
-function translate(error) {
-  if (error instanceof AdmissionError) throw error;
-  if (error instanceof AdmissionStoreError) {
-    const map = { RATE_LIMITED: 'RATE_LIMITED', CHALLENGE_NOT_FOUND: 'CHALLENGE_NOT_FOUND', CHALLENGE_MISMATCH: 'CHALLENGE_MISMATCH', CHALLENGE_EXPIRED: 'CHALLENGE_EXPIRED', CHALLENGE_REPLAY: 'CHALLENGE_REPLAY', ADMISSION_USED: 'ADMISSION_USED' };
-    fail(map[error.code] ?? 'STORE_FAILURE');
-  }
-  throw error;
+function clientHash(clientId) {
+  if (typeof clientId !== 'string' || !clientId.trim() || clientId.length > 256) fail('INVALID_CLIENT');
+  return sha256(clientId);
 }
 
-/**
- * Wallet-bound paid admission boundary. It issues no admission unless both owner-provisioned policy and
- * independently verified external eligibility evidence are current. Free local practice is outside this class.
- */
+function approvalExpiry(policy) {
+  return Math.min(policy.expiresAt, policy.pepeRightsEvidence.expiresAt,
+    policy.legalApproval.expiresAt, policy.securityApproval.expiresAt);
+}
+
 export class AdmissionService {
-  #store; #ledger; #rulesHash; #authority; #policySource; #evidenceProvider; #clock; #random; #cfg; #pending = new Map();
-  constructor({ databasePath, ledger, rulesHash, authority, policySource, evidenceProvider, clock = () => Math.floor(Date.now() / 1000), randomBytes = nodeRandomBytes,
-    challengeTtlS = DEFAULT_CHALLENGE_TTL_S, quoteTtlS = DEFAULT_QUOTE_TTL_S, minFinalityWindowS = 90, minPlayWindowS = 300, rateLimit = { limit: 8, windowS: 3600 } }) {
-    this.#ledger = address(ledger, 'ledger'); this.#rulesHash = h32(rulesHash, 'rulesHash');
-    if (!authority || authority.role !== 'admission-authority' || !isHex(authority.address, 20) || typeof authority.sign !== 'function') fail('INVALID_AUTHORITY');
-    if (!policySource || typeof policySource.getCurrentPolicy !== 'function') fail('POLICY_SOURCE_REQUIRED');
-    if (!evidenceProvider || typeof evidenceProvider.assess !== 'function' || typeof evidenceProvider.verify !== 'function') fail('EVIDENCE_PROVIDER_REQUIRED');
-    if (typeof clock !== 'function' || typeof randomBytes !== 'function') fail('INVALID_ARGUMENT');
-    for (const [k, v] of Object.entries({ challengeTtlS, quoteTtlS, minFinalityWindowS, minPlayWindowS })) if (!Number.isSafeInteger(v) || v < 1) fail('INVALID_ARGUMENT', k);
-    if (!Number.isSafeInteger(rateLimit.limit) || rateLimit.limit < 1 || !Number.isSafeInteger(rateLimit.windowS) || rateLimit.windowS < 1) fail('INVALID_ARGUMENT', 'rateLimit');
-    this.#clock = clock; this.#random = randomBytes; this.#cfg = { challengeTtlS, quoteTtlS, minFinalityWindowS, minPlayWindowS, rateLimit };
-    this.#authority = authority; this.#policySource = policySource; this.#evidenceProvider = evidenceProvider;
-    this.#store = new AdmissionStore(databasePath, { clock });
+  #store; #ledger; #rulesHash; #authority; #policySource; #evidenceProvider;
+  #finalitySource; #custody; #clock; #cfg;
+
+  constructor({
+    databasePath, ledger, rulesHash, authority, policySource, evidenceProvider, finalitySource, seedCustody,
+    clock = () => Math.floor(Date.now() / 1000),
+    challengeTtlS = DEFAULT_CHALLENGE_TTL_S, sessionTtlS = 900, quoteTtlS = DEFAULT_QUOTE_TTL_S,
+    minFinalityWindowS = MIN_FINALITY_WINDOW_S, minPlayWindowS = MIN_PLAY_WINDOW_S,
+    maxFinalizedAgeS = 1200, challengeCapacity = 4096, sessionCapacity = 4096, signatureAttempts = 3,
+    rateLimit = {},
+  }) {
+    this.#ledger = address(ledger, 'ledger');
+    this.#rulesHash = h32(rulesHash, 'rulesHash');
+    if (BigInt(this.#ledger) === 0n) fail('INVALID_ARGUMENT', 'ledger');
+    if (authority?.role !== 'admission-authority' || !isHex(authority.address, 20) ||
+        BigInt(authority.address) === 0n || typeof authority.sign !== 'function') fail('INVALID_AUTHORITY');
+    if (typeof policySource?.getCurrentPolicy !== 'function') fail('POLICY_SOURCE_REQUIRED');
+    if (typeof evidenceProvider?.assess !== 'function' || typeof evidenceProvider.verify !== 'function') fail('EVIDENCE_PROVIDER_REQUIRED');
+    if (typeof clock !== 'function') fail('INVALID_ARGUMENT', 'clock');
+    const limits = { global: 2048, client: 60, wallet: 8, windowS: 60, ...rateLimit };
+    const bounds = {
+      challengeTtlS: [challengeTtlS, 1, 300], sessionTtlS: [sessionTtlS, 1, 900],
+      quoteTtlS: [quoteTtlS, 1, 300], maxFinalizedAgeS: [maxFinalizedAgeS, 1, 1200],
+      minFinalityWindowS: [minFinalityWindowS, MIN_FINALITY_WINDOW_S, 86400],
+      minPlayWindowS: [minPlayWindowS, MIN_PLAY_WINDOW_S, 86400],
+      challengeCapacity: [challengeCapacity, 1, 4096], sessionCapacity: [sessionCapacity, 1, 4096],
+      signatureAttempts: [signatureAttempts, 1, 5], global: [limits.global, 1, 2048],
+      client: [limits.client, 1, 2048], wallet: [limits.wallet, 1, 2048], windowS: [limits.windowS, 1, 3600],
+    };
+    for (const [field, [value, min, max]] of Object.entries(bounds)) {
+      if (!Number.isSafeInteger(value) || value < min || value > max) fail('INVALID_ARGUMENT', field);
+    }
+    this.#cfg = { challengeTtlS, sessionTtlS, quoteTtlS, minFinalityWindowS, minPlayWindowS,
+      maxFinalizedAgeS, challengeCapacity, sessionCapacity, signatureAttempts, limits };
+    this.#clock = clock;
+    this.#authority = authority;
+    this.#policySource = policySource;
+    this.#evidenceProvider = evidenceProvider;
+    this.#finalitySource = finalitySource;
+    this.#custody = seedCustody;
+    this.#store = new AdmissionStore(databasePath, { clock: () => this.#now() });
   }
+
   close() { this.#store.close(); }
-  #now() { const n = this.#clock(); if (!Number.isSafeInteger(n) || n < 0) fail('INVALID_CLOCK'); return n; }
-  #randomHex(size) { const b = this.#random(size); if (!(b instanceof Uint8Array) || b.length !== size) fail('RANDOMNESS_FAILURE'); return `0x${Buffer.from(b).toString('hex')}`; }
-  async #policy(now) {
-    let raw; try { raw = await this.#policySource.getCurrentPolicy(); } catch { fail('POLICY_UNAVAILABLE'); }
-    return validateProvisionedPolicy(raw, now);
+  cleanup() { this.#store.cleanup(); }
+
+  #now() {
+    const now = this.#clock();
+    if (!Number.isSafeInteger(now) || now < 331200 || now > 253402300000) fail('INVALID_CLOCK');
+    return now;
   }
-  #availability(policy, origin, now) {
-    if (!policy.allowedOrigins.includes(origin)) fail('ORIGIN_NOT_APPROVED');
-    if (policy.expiresAt - now < this.#cfg.quoteTtlS) policyFail('policy expires before quote');
+  #rate(operation, clientId) {
+    const { global, client, windowS } = this.#cfg.limits;
+    // Charge the outer bucket even if the caller has exhausted an inner bucket.
+    this.#store.rateLimit(operation + ':global', global, windowS, { prune: true });
+    const hash = clientHash(clientId);
+    this.#store.rateLimit(operation + ':client:' + hash, client, windowS);
+    return hash;
   }
-  async requestChallenge({ wallet, origin, action, sku }) {
+  #walletRate(operation, wallet) {
+    const { wallet: limit, windowS } = this.#cfg.limits;
+    this.#store.rateLimit(operation + ':wallet:' + wallet, limit, windowS);
+  }
+  async #policy(origin) {
+    let policy;
     try {
-      wallet = address(wallet); origin = originOf(origin); actionSku(action, sku); const now = this.#now();
-      const policy = await this.#policy(now); this.#availability(policy, origin, now);
-      this.#store.rateLimit(`challenge:${sha256(`${wallet}|${origin}`)}`, this.#cfg.rateLimit.limit, this.#cfg.rateLimit.windowS);
-      const c = { id: opaque(this.#random(16)), nonce: opaque(this.#random(16)), wallet, origin, action, sku, issuedAt: now, expiry: now + this.#cfg.challengeTtlS };
-      this.#store.createChallenge(c);
-      return Object.freeze({ ...c, chainId: CHAIN_ID, message: challengeMessage(c) });
-    } catch (e) { translate(e); }
+      const raw = structuredClone(await this.#policySource.getCurrentPolicy());
+      policy = validateProvisionedPolicy(raw, this.#now());
+    } catch (error) {
+      if (error instanceof AdmissionError) throw error;
+      fail('POLICY_UNAVAILABLE');
+    }
+    if (!policy.allowedOrigins.includes(origin)) fail('ORIGIN_NOT_APPROVED');
+    return policy;
   }
+
+  async requestChallenge({ wallet, origin, action, sku, clientId }) {
+    const client = this.#rate('challenge', clientId);
+    wallet = address(wallet);
+    origin = originOf(origin);
+    actionSku(action, sku);
+    this.#walletRate('challenge', wallet);
+    const policy = await this.#policy(origin);
+    const issuedAt = this.#now();
+    const c = {
+      id: nodeRandomBytes(16).toString('hex'), nonce: nodeRandomBytes(16).toString('hex'),
+      wallet, origin, chainId: CHAIN_ID, action, sku, issuedAt,
+      expiry: Math.min(issuedAt + this.#cfg.challengeTtlS, approvalExpiry(policy)),
+    };
+    this.#store.createChallenge(c, client, this.#cfg.challengeCapacity);
+    return Object.freeze({ ...c, message: challengeMessage(c) });
+  }
+
+  async createSession({ challengeId, nonce, signature, origin, chainId, clientId }) {
+    const client = this.#rate('proof', clientId);
+    origin = originOf(origin);
+    if (chainId !== CHAIN_ID || typeof challengeId !== 'string' || !CHALLENGE.test(challengeId) ||
+        typeof nonce !== 'string' || !CHALLENGE.test(nonce)) fail('INVALID_ARGUMENT');
+    const proof = { id: challengeId, nonce, origin, chainId, clientHash: client };
+    const candidate = this.#store.checkChallenge(proof);
+    this.#walletRate('proof', candidate.wallet);
+    const c = this.#store.claimAttempt(proof, this.#cfg.signatureAttempts);
+    const message = challengeMessage({
+      id: c.id, nonce, wallet: c.wallet, origin: c.origin, chainId: c.chain_id,
+      action: c.action, sku: c.sku, issuedAt: c.issued_at, expiry: c.expiry,
+    });
+    let wallet;
+    try { wallet = recoverAddress(personalMessageDigest(message), signature); }
+    catch { fail('WALLET_SIGNATURE_INVALID'); }
+    if (wallet !== c.wallet) fail('WALLET_SIGNATURE_MISMATCH');
+    const policy = await this.#policy(origin);
+    const token = nodeRandomBytes(32).toString('hex');
+    const expiresAt = Math.min(this.#now() + this.#cfg.sessionTtlS, approvalExpiry(policy));
+    this.#store.createSession(proof, token, expiresAt, this.#cfg.sessionCapacity);
+    return Object.freeze({ token, wallet, origin, chainId, action: c.action, sku: c.sku, expiresAt });
+  }
+
+  authenticateSession({ token, wallet, origin, chainId }) {
+    if (typeof token !== 'string' || !TOKEN.test(token)) fail('INVALID_SESSION');
+    wallet = address(wallet);
+    origin = originOf(origin);
+    const s = this.#store.session(token);
+    if (!s || s.wallet !== wallet || s.origin !== origin || s.chain_id !== chainId) fail('INVALID_SESSION');
+    return Object.freeze({ wallet, origin, chainId, action: s.action, sku: s.sku, expiresAt: s.expiry });
+  }
+
   async #verifyEvidence({ wallet, origin, action, sku, epoch, policy, claims }) {
     let assessment, verified;
+    const context = Object.freeze({ wallet, origin, chainId: CHAIN_ID, action, sku, epoch, policyHash: policy.policyHash });
     try {
-      assessment = await this.#evidenceProvider.assess({ wallet, origin, chainId: CHAIN_ID, action, sku, epoch, policy: { policyId: policy.policyId, version: policy.version, policyHash: policy.policyHash }, claims });
-      verified = await this.#evidenceProvider.verify({ assessment, wallet, origin, chainId: CHAIN_ID, action, sku, epoch, policyHash: policy.policyHash });
+      assessment = structuredClone(await this.#evidenceProvider.assess({
+        ...context, policy: { policyId: policy.policyId, version: policy.version, policyHash: policy.policyHash }, claims,
+      }));
+      verified = await this.#evidenceProvider.verify({ ...context, assessment: structuredClone(assessment) });
     } catch { fail('EVIDENCE_UNAVAILABLE'); }
-    if (!assessment || assessment.decision !== 'approved' || verified !== true || !Number.isSafeInteger(assessment.expiresAt) || assessment.expiresAt <= this.#now() ||
-      typeof assessment.providerId !== 'string' || !assessment.providerId || typeof assessment.assessmentId !== 'string' || !assessment.assessmentId ||
-      !isHex(assessment.evidenceHash, 32) || !assessment.assessments || policy.eligibility.requiredAssessments.some(k => assessment.assessments[k] !== 'approved') ||
-      !Number.isSafeInteger(assessment.ageAtLeast) || assessment.ageAtLeast < policy.eligibility.minAge || !policy.jurisdictions.includes(assessment.jurisdiction)) fail('EVIDENCE_DENIED');
-    return { providerId: assessment.providerId, assessmentId: assessment.assessmentId, evidenceHash: assessment.evidenceHash.toLowerCase(), expiresAt: assessment.expiresAt };
+    if (!assessment || assessment.decision !== 'approved' || verified !== true ||
+        !Number.isSafeInteger(assessment.expiresAt) || assessment.expiresAt <= this.#now() ||
+        typeof assessment.providerId !== 'string' || !assessment.providerId || assessment.providerId.length > 256 ||
+        typeof assessment.assessmentId !== 'string' || !assessment.assessmentId || assessment.assessmentId.length > 1024 ||
+        !isHex(assessment.evidenceHash, 32) || !assessment.assessments ||
+        policy.eligibility.requiredAssessments.some(k => assessment.assessments[k] !== 'approved') ||
+        !Number.isSafeInteger(assessment.ageAtLeast) || assessment.ageAtLeast < policy.eligibility.minAge ||
+        !policy.jurisdictions.includes(assessment.jurisdiction)) fail('EVIDENCE_DENIED');
+    return assessment;
   }
+
+  async #finalizedHead() {
+    let head;
+    try { head = await this.#finalitySource.getFinalizedHead(); }
+    catch { fail('FINALITY_UNAVAILABLE'); }
+    const now = this.#now();
+    if (head?.status !== 'agreed' || head.chainId !== CHAIN_ID ||
+        !Number.isSafeInteger(head.blockNumber) || head.blockNumber <= 0 ||
+        !isHex(head.blockHash, 32) || BigInt(head.blockHash) === 0n ||
+        !Number.isSafeInteger(head.timestamp) || !Number.isSafeInteger(head.observedAt) ||
+        head.timestamp < 331200 || head.timestamp > head.observedAt || head.observedAt > now ||
+        now - head.timestamp > this.#cfg.maxFinalizedAgeS || now - head.observedAt > 30) fail('FINALITY_UNAVAILABLE');
+    return now;
+  }
+
   #window(action, epoch, now) {
     const w = epochWindow(epoch);
+    const finality = this.#cfg.minFinalityWindowS;
+    let lastExpiry = w.end - 1;
     if (action === ACTION.GAME_ENTRY) {
-      if (!canEnter(now, epoch) || now + this.#cfg.minFinalityWindowS > w.entryCutoff || now + this.#cfg.minFinalityWindowS + this.#cfg.minPlayWindowS > w.finalCheckpoint) fail('INSUFFICIENT_PLAY_WINDOW');
-      return Math.min(now + this.#cfg.quoteTtlS, w.entryCutoff - this.#cfg.minFinalityWindowS);
+      lastExpiry = Math.min(lastExpiry, w.entryCutoff - finality - 1,
+        w.finalCheckpoint - finality - this.#cfg.minPlayWindowS);
+      if (lastExpiry <= now) fail('INSUFFICIENT_PLAY_WINDOW');
+    } else if (action === ACTION.ROYAL_PURCHASE) {
+      lastExpiry = Math.min(lastExpiry, w.royalCutoff - finality - 1);
+      if (lastExpiry <= now) fail('INSUFFICIENT_FINALITY_WINDOW');
     }
-    if (action === ACTION.ROYAL_PURCHASE) {
-      if (now >= w.royalCutoff || now + this.#cfg.minFinalityWindowS > w.royalCutoff) fail('INSUFFICIENT_FINALITY_WINDOW');
-      return Math.min(now + this.#cfg.quoteTtlS, w.royalCutoff - this.#cfg.minFinalityWindowS);
-    }
-    return now + this.#cfg.quoteTtlS;
+    return Math.min(now + this.#cfg.quoteTtlS, lastExpiry);
   }
-  async requestAdmission({ challengeId, nonce, signature, claims = undefined }) {
-    if (typeof challengeId !== 'string' || typeof nonce !== 'string' || !isHex(signature, 65)) fail('INVALID_ARGUMENT');
-    const inFlight = this.#pending.get(challengeId); if (inFlight) return inFlight;
-    const p = this.#requestAdmission({ challengeId, nonce, signature: signature.toLowerCase(), claims }); this.#pending.set(challengeId, p);
-    try { return await p; } finally { this.#pending.delete(challengeId); }
+
+  #aad(admission) {
+    return Buffer.from(canonicalJSON({ purpose: 'pepe-run:admission-seed:v1', chainId: CHAIN_ID,
+      ledger: this.#ledger, admission }));
   }
-  async #requestAdmission({ challengeId, nonce, signature, claims }) {
+  async #openSeed(envelope, admission) {
+    let secret;
     try {
-      const now = this.#now(), c = this.#store.getChallenge(challengeId);
-      let wallet;
-      try { wallet = recoverAddress(personalMessageDigest(challengeMessage({ id: c.id, nonce, wallet: c.wallet, origin: c.origin, action: c.action, sku: c.sku, issuedAt: c.issued_at, expiry: c.expiry })), signature); }
-      catch { fail('WALLET_SIGNATURE_INVALID'); }
-      if (wallet !== c.wallet) fail('WALLET_SIGNATURE_MISMATCH');
-      const policy = await this.#policy(now); this.#availability(policy, c.origin, now);
-      const epoch = epochOf(now), expiry = this.#window(c.action, epoch, now);
-      const evidence = await this.#verifyEvidence({ wallet, origin: c.origin, action: c.action, sku: c.sku, epoch, policy, claims });
-      if (evidence.expiresAt < expiry) fail('EVIDENCE_EXPIRES_TOO_SOON');
-      const scopeKey = `${wallet}:${c.action}:${c.sku}:${epoch}`;
-      const secret = this.#randomHex(32), admissionNonce = BigInt(this.#randomHex(32)).toString();
-      const admission = { wallet, action: c.action, sku: c.sku, epoch: String(epoch), nonce: admissionNonce, expiry: String(expiry), rulesHash: this.#rulesHash, termsHash: h32(policy.termsHash, 'termsHash'), policyHash: policy.policyHash,
-        seedCommitment: seedCommitment({ ledger: this.#ledger, wallet, nonce: admissionNonce, seedSecret: secret }) };
-      const quote = { id: opaque(this.#random(16)), wallet, action: c.action, sku: c.sku, epoch: String(epoch), policyHash: admission.policyHash, termsHash: admission.termsHash, rulesHash: admission.rulesHash,
-        evidenceProvider: evidence.providerId, evidenceReference: evidence.assessmentId, evidenceHash: evidence.evidenceHash, evidenceExpiry: evidence.expiresAt,
-        seedCommitment: admission.seedCommitment, seedSecret: secret, admissionJson: canonicalJSON(admission), expiry };
-      const reserved = this.#store.reserveQuote({ challengeId, nonce, proof: signature, scopeKey, quote });
-      if (reserved.state === 'signed') return this.#quoteResponse(reserved);
-      if (reserved.state !== 'signing') fail('ADMISSION_UNAVAILABLE');
-      // A second process has reserved this scope. It must not independently sign a new quote; retry after it completes.
-      if (reserved.challenge_id !== challengeId) fail('ADMISSION_IN_PROGRESS');
-      // This is the only signing call. The recovered signer is checked before the quote becomes usable.
-      let digest, authoritySignature;
+      if (!isSeedEnvelope(envelope)) fail('CUSTODY_UNAVAILABLE');
+      secret = await this.#custody.open(envelope, this.#aad(admission));
+      if (!Buffer.isBuffer(secret) || secret.length !== 32) fail('CUSTODY_UNAVAILABLE');
+      const seedSecret = '0x' + secret.toString('hex');
+      if (seedCommitment({ ledger: this.#ledger, wallet: admission.wallet, nonce: admission.nonce, seedSecret }) !==
+          admission.seedCommitment) fail('CUSTODY_UNAVAILABLE');
+      return seedSecret;
+    } catch { fail('CUSTODY_UNAVAILABLE'); }
+    finally { if (Buffer.isBuffer(secret)) secret.fill(0); }
+  }
+  async #newQuote(session, policy, evidence, epoch, expiry) {
+    const { wallet, origin, action, sku } = session;
+    const nonce = BigInt('0x' + nodeRandomBytes(32).toString('hex')).toString();
+    const secret = nodeRandomBytes(32);
+    const admission = { wallet, action, sku, epoch: String(epoch), nonce, expiry: String(expiry),
+      rulesHash: this.#rulesHash, termsHash: h32(policy.termsHash, 'termsHash'), policyHash: policy.policyHash,
+      seedCommitment: seedCommitment({ ledger: this.#ledger, wallet, nonce, seedSecret: '0x' + secret.toString('hex') }) };
+    let envelope;
+    try {
+      const sealed = await this.#custody.seal(secret, this.#aad(admission));
+      envelope = { keyRef: sealed.keyRef, ciphertext: sealed.ciphertext };
+    } catch { fail('CUSTODY_UNAVAILABLE'); }
+    finally { secret.fill(0); }
+    await this.#openSeed(envelope, admission);
+    return {
+      id: nodeRandomBytes(16).toString('hex'), wallet, origin, action, sku, epoch: String(epoch),
+      policyHash: admission.policyHash, termsHash: admission.termsHash, rulesHash: admission.rulesHash,
+      evidenceProvider: evidence.providerId, evidenceReference: evidence.assessmentId,
+      evidenceHash: evidence.evidenceHash.toLowerCase(), evidenceExpiry: evidence.expiresAt,
+      seedCommitment: admission.seedCommitment, seedCiphertext: envelope.ciphertext, seedKeyRef: envelope.keyRef,
+      admissionJson: canonicalJSON(admission), expiry,
+    };
+  }
+
+  async #checkBeforeRelease({ row, session, policy, evidence, epoch }) {
+    const current = await this.#policy(session.origin);
+    if (current.policyHash !== policy.policyHash || row.policy_hash !== current.policyHash ||
+        row.origin !== session.origin || row.rules_hash !== this.#rulesHash) fail('POLICY_CHANGED');
+    const now = await this.#finalizedHead();
+    if (epochOf(now) !== epoch || row.expiry <= now || row.expiry > Math.min(
+      this.#window(session.action, epoch, now), approvalExpiry(current), session.expiresAt,
+      evidence.expiresAt, row.evidence_expiry,
+    )) fail('ADMISSION_EXPIRED');
+  }
+
+  async requestAdmission({ token, wallet, origin, chainId, action, sku, claims, clientId }) {
+    this.#rate('quote', clientId);
+    const session = this.authenticateSession({ token, wallet, origin, chainId });
+    if (action !== session.action || sku !== session.sku) fail('SESSION_SCOPE_MISMATCH');
+    this.#walletRate('quote', session.wallet);
+    if (typeof this.#custody?.seal !== 'function' || typeof this.#custody.open !== 'function') fail('CUSTODY_UNAVAILABLE');
+    const policy = await this.#policy(session.origin);
+    const initial = await this.#finalizedHead();
+    const epoch = epochOf(initial);
+    this.#window(action, epoch, initial);
+    const evidence = await this.#verifyEvidence({ ...session, epoch, policy, claims });
+    const now = await this.#finalizedHead();
+    if (epochOf(now) !== epoch) fail('ADMISSION_EXPIRED');
+    const expiry = Math.min(this.#window(action, epoch, now), session.expiresAt, approvalExpiry(policy), evidence.expiresAt);
+    if (expiry <= now) fail('ADMISSION_EXPIRED');
+    const quote = await this.#newQuote(session, policy, evidence, epoch, expiry);
+    const scope = `${session.wallet}:${action}:${sku}:${epoch}`;
+    const { row, created } = this.#store.reserveQuote(scope, quote);
+    const admission = JSON.parse(row.admission_json);
+    if (!created) {
+      if (row.state !== 'signed') fail('ADMISSION_IN_PROGRESS');
+      await this.#openSeed({ keyRef: row.seed_key_ref, ciphertext: row.seed_ciphertext }, admission);
+      await this.#checkBeforeRelease({ row, session, policy, evidence, epoch });
+      if (this.#store.wasUsed(row.digest)) fail('ADMISSION_USED');
+      return this.#quoteResponse(row, admission);
+    }
+    try {
+      await this.#checkBeforeRelease({ row, session, policy, evidence, epoch });
+      const domain = { ledger: this.#ledger };
+      const digest = admissionDigest(domain, admission);
+      let signature;
       try {
-        const parsed = JSON.parse(reserved.admission_json); digest = admissionDigest({ ledger: this.#ledger }, parsed);
-        authoritySignature = await signAdmission(this.#authority, { ledger: this.#ledger }, parsed);
-        if (recoverAddress(digest, authoritySignature) !== this.#authority.address.toLowerCase()) fail('AUTHORITY_SIGNATURE_MISMATCH');
-      } catch (e) { this.#store.failQuote(reserved.id, e instanceof AdmissionError ? e.code : 'AUTHORITY_UNAVAILABLE'); throw e instanceof AdmissionError ? e : new AdmissionError('AUTHORITY_UNAVAILABLE'); }
-      return this.#quoteResponse(this.#store.completeQuote(reserved.id, { digest, signature: authoritySignature }));
-    } catch (e) { translate(e); }
+        signature = await signAdmission(this.#authority, domain, Object.freeze(admission));
+        if (recoverAddress(digest, signature) !== this.#authority.address.toLowerCase()) fail('AUTHORITY_SIGNATURE_MISMATCH');
+      } catch (error) {
+        if (error instanceof AdmissionError) throw error;
+        fail('AUTHORITY_UNAVAILABLE');
+      }
+      await this.#checkBeforeRelease({ row, session, policy, evidence, epoch });
+      return this.#quoteResponse(this.#store.completeQuote(row.id, digest, signature), admission);
+    } catch (error) {
+      this.#store.failQuote(row.id);
+      throw error;
+    }
   }
-  #quoteResponse(row) {
-    if (row.state !== 'signed' || !row.digest || !row.signature) fail('ADMISSION_IN_PROGRESS');
-    return Object.freeze({ quoteId: row.id, ledger: this.#ledger, chainId: CHAIN_ID, admission: JSON.parse(row.admission_json), digest: row.digest, signature: row.signature });
+
+  #quoteResponse(row, admission) {
+    return Object.freeze({ quoteId: row.id, ledger: this.#ledger, chainId: CHAIN_ID,
+      admission: Object.freeze(admission), digest: row.digest, signature: row.signature });
   }
-  /** Verify an issued admission before presenting it to a purchase flow; a valid-but-unrecorded signature is refused. */
+
+  /** Confirm an exact issued quote using the stored, already-recovered signature. */
   async verifyIssuedAdmission({ response, wallet, origin, action, sku }) {
-    try {
-      wallet = address(wallet); origin = originOf(origin); actionSku(action, sku); const now = this.#now();
-      if (!response || response.ledger !== this.#ledger || response.chainId !== CHAIN_ID || !response.admission || response.admission.wallet !== wallet || response.admission.action !== action || response.admission.sku !== sku) fail('ADMISSION_MISMATCH');
-      let digest, signer;
-      try { digest = admissionDigest({ ledger: this.#ledger }, response.admission); signer = recoverAddress(digest, response.signature); }
-      catch { fail('INVALID_ADMISSION_SIGNATURE'); }
-      if (digest !== response.digest || signer !== this.#authority.address.toLowerCase()) fail('INVALID_ADMISSION_SIGNATURE');
-      if (BigInt(response.admission.expiry) <= BigInt(now)) fail('ADMISSION_EXPIRED');
-      const policy = await this.#policy(now); this.#availability(policy, origin, now);
-      if (response.admission.rulesHash !== this.#rulesHash || response.admission.termsHash !== policy.termsHash.toLowerCase() || response.admission.policyHash !== policy.policyHash) fail('POLICY_CHANGED');
-      const stored = this.#store.quoteByDigest(digest);
-      if (!stored || stored.wallet !== wallet || stored.action !== action || stored.sku !== sku || stored.expiry <= now) fail('ADMISSION_NOT_ISSUED');
-      return true;
-    } catch (e) { translate(e); }
+    wallet = address(wallet);
+    origin = originOf(origin);
+    actionSku(action, sku);
+    if (response?.ledger !== this.#ledger || response.chainId !== CHAIN_ID ||
+        response.admission?.wallet !== wallet || response.admission.action !== action ||
+        response.admission.sku !== sku || !isHex(response.digest, 32)) fail('ADMISSION_MISMATCH');
+    const row = this.#store.quoteByDigest(response.digest);
+    if (!row || row.id !== response.quoteId) fail('ADMISSION_NOT_ISSUED');
+    if (row.signature !== response.signature) fail('INVALID_ADMISSION_SIGNATURE');
+    let serialized;
+    try { serialized = canonicalJSON(response.admission, 2048); }
+    catch { fail('ADMISSION_MISMATCH'); }
+    if (serialized !== row.admission_json) fail('ADMISSION_MISMATCH');
+    const policy = await this.#policy(origin);
+    if (row.origin !== origin) fail('ADMISSION_MISMATCH');
+    if (row.policy_hash !== policy.policyHash || row.rules_hash !== this.#rulesHash) fail('POLICY_CHANGED');
+    if (row.expiry <= this.#now()) fail('ADMISSION_EXPIRED');
+    if (this.#store.wasUsed(row.digest)) fail('ADMISSION_USED');
+    return true;
   }
-  /** Called by the trusted finalized-chain indexer; `useEvidence` is hashed, not retained. */
+
+  /** Trusted indexer only. An exact retry is idempotent. */
   recordAdmissionUse({ digest, useEvidence }) {
-    try {
-      if (!isHex(digest, 32) || typeof useEvidence !== 'string' || !useEvidence) fail('INVALID_ARGUMENT');
-      if (!this.#store.quoteByDigest(digest)) fail('ADMISSION_NOT_ISSUED');
-      return this.#store.recordUse(digest, useEvidence);
-    } catch (e) { translate(e); }
+    if (!isHex(digest, 32) || typeof useEvidence !== 'string' || !useEvidence || useEvidence.length > 8192) fail('INVALID_ARGUMENT');
+    return this.#store.recordUse(digest.toLowerCase(), useEvidence);
+  }
+
+  /** Trusted runtime/verifier only, after the indexer records a finalized game admission use. */
+  async openUsedGameSeed({ digest }) {
+    if (!isHex(digest, 32)) fail('INVALID_ARGUMENT');
+    digest = digest.toLowerCase();
+    const row = this.#store.quoteByDigest(digest);
+    if (!row || row.action !== ACTION.GAME_ENTRY || !this.#store.wasUsed(digest)) fail('FINALIZED_GAME_USE_REQUIRED');
+    const admission = JSON.parse(row.admission_json);
+    const seedSecret = await this.#openSeed({ keyRef: row.seed_key_ref, ciphertext: row.seed_ciphertext }, admission);
+    return Object.freeze({ admission: Object.freeze(admission), seedSecret });
   }
 }
 
-export { AdmissionStore } from './store.mjs';
+export { AdmissionStore, AdmissionStoreError } from './store.mjs';
+export { createSeedCustody } from './custody.mjs';
 export { recoverAddress, personalMessageDigest } from './secp256k1.mjs';
