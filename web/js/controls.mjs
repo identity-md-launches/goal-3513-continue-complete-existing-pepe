@@ -61,7 +61,7 @@ export class ControlState {
 
 // Wire DOM events. `onAction(name)` receives 'start' / 'pause' / 'mute' meta actions.
 // Returns a function that removes every listener.
-export function bindControls({ target = globalThis, controls, jumpEl, duckEl, onAction, isTyping } = {}) {
+export function bindControls({ target = globalThis, controls, jumpEl, duckEl, onAction, isTyping, onGesture } = {}) {
   const offs = [];
   const on = (el, type, fn, opts) => {
     if (!el) return;
@@ -69,6 +69,8 @@ export function bindControls({ target = globalThis, controls, jumpEl, duckEl, on
     offs.push(() => el.removeEventListener(type, fn, opts));
   };
 
+  // any first key/pointer gesture may unlock audio (browser autoplay policy); never alters inputs
+  for (const t of ['pointerdown', 'keydown']) on(target, t, () => { if (onGesture) onGesture(); }, true);
   on(target, 'keydown', (e) => {
     if (isTyping && isTyping(e)) return;
     const bit = maskForKey(e.code);
