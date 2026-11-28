@@ -8,7 +8,7 @@ const role = process.argv[2];
 const prefix = PREFIX[role];
 const key = testKey();
 const secret = '0x' + randomBytes(32).toString('hex');
-let now, built, outgoing = 0;
+let now, built, outgoing = 0, signatures = 0;
 const pending = new Map();
 const realClock = Date.now;
 Date.now = () => now ?? realClock();
@@ -41,7 +41,7 @@ process.on('message', async message => {
           { method: 'GET', path: /^\/v1\/health$/, peers: [config.verifierEnv[prefix + 'SELF_ID']],
             run: () => ({ ok: true, signer: key.address }) },
           { method: 'POST', path: /^\/v1\/sign$/, peers: [config.verifierEnv[prefix + 'SELF_ID']],
-            run: async ({ body }) => ({ signature: await key.signDigest(body.digest) }) },
+            run: async ({ body }) => { signatures++; return { signature: await key.signDigest(body.digest) }; } },
         ] });
       built = createRoleProcess(role, config, {
         clock, readFile: file => file === 'local-signer-secret' ? secret : files[file],
@@ -59,6 +59,7 @@ process.on('message', async message => {
       });
       reply(message.id, 'configured');
     } else if (message.operation === 'handle') reply(message.id, await built.handle(message.data));
+    else if (message.operation === 'signatures') reply(message.id, signatures);
     else if (message.operation === 'step') reply(message.id, await built.step());
     else if (message.operation === 'close') { await built?.close(); reply(message.id, 'closed'); process.disconnect(); }
   } catch (error) {

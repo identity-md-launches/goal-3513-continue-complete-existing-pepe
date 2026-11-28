@@ -93,19 +93,25 @@ export class RawJson { constructor(text) { this.text = text; Object.freeze(this)
  * Builds are serialized (maxBuilds) with a bounded queue -> BACKPRESSURE; built manifests are cached for ttlMs
  * (controlled clock) in an LRU of maxCached entries so memory is bounded by maxCached * MAX_DOCUMENT_BYTES.
  */
-export function createEvidencePager({ kind, load, keyOf = (id, ctx) => id + '|' + (ctx?.peer ?? ''), clock = Date.now, ttlMs = 30000, maxCached = 2, maxBuilds = 1, maxQueued = 4 }) {
+export function createEvidencePager({ kind, load, keyOf = (id, ctx) => id + '|' + (ctx?.peer ?? ''), clock = Date.now, ttlMs = 30000, maxCached = 2, maxBuilds = 1, maxQueued = 4, version = () => 0 }) {
   if (!KINDS.includes(kind) || typeof load !== 'function') fail('CONFIG_INVALID', 'pager');
   const cache = new Map(), building = new Map(), queue = [];
-  let active = 0, peakActive = 0, builds = 0, refused = 0;
+  let active = 0, peakActive = 0, builds = 0, refused = 0, revision = 0;
+  const stamp = id => [version(id), revision];
+  function assertCurrent(id, expected) {
+    const current = stamp(id);
+    if (current[0] !== expected[0] || current[1] !== expected[1]) fail('MANIFEST_STALE');
+  }
   const acquire = () => {
     if (active < maxBuilds) { active++; peakActive = Math.max(peakActive, active); return Promise.resolve(); }
     if (queue.length >= maxQueued) { refused++; fail('BACKPRESSURE', 'evidence build queue full'); }
     return new Promise(r => queue.push(r));
   };
   const release = () => { const next = queue.shift(); if (next) next(); else active--; };
-  async function entry(sessionId, ctx, fresh) {
+  async function entry(sessionId, ctx, fresh, expected) {
     if (!HEX32.test(sessionId ?? '')) fail('INVALID_ARGUMENT');
-    const key = keyOf(sessionId, ctx), now = clock();
+    assertCurrent(sessionId, expected);
+    const key = JSON.stringify([keyOf(sessionId, ctx), ...expected]), now = clock();
     for (const [k, e] of cache) if (e.expires <= now) cache.delete(k);
     const hit = cache.get(key);
     if (hit && !fresh) { cache.delete(key); cache.set(key, hit); return hit; }
@@ -113,8 +119,11 @@ export function createEvidencePager({ kind, load, keyOf = (id, ctx) => id + '|' 
     const p = (async () => {
       await acquire();
       try {
+        assertCurrent(sessionId, expected);
         builds++;
-        const built = paginate(kind, await load(sessionId, ctx), sessionId);
+        const document = await load(sessionId, ctx);
+        assertCurrent(sessionId, expected);
+        const built = paginate(kind, document, sessionId);
         const e = { ...built, expires: clock() + ttlMs };
         cache.set(key, e); while (cache.size > maxCached) cache.delete(cache.keys().next().value);
         return e;
@@ -126,15 +135,20 @@ export function createEvidencePager({ kind, load, keyOf = (id, ctx) => id + '|' 
   return Object.freeze({
     kind,
     stats: () => ({ active, queued: queue.length, cached: cache.size, peakActive, builds, refused }),
-    invalidate(sessionId) { for (const k of [...cache.keys()]) if (k.startsWith(sessionId)) cache.delete(k); },
+    invalidate() { revision++; cache.clear(); },
     async manifest(sessionId, ctx = {}) {
-      const e = await entry(sessionId, ctx, false);
+      if (!HEX32.test(sessionId ?? '')) fail('INVALID_ARGUMENT');
+      const expected = stamp(sessionId);
+      const e = await entry(sessionId, ctx, false, expected);
+      assertCurrent(sessionId, expected);
       return new RawJson(`{"manifestRoot":"${e.root}","manifest":${e.manifestText}}`);
     },
     async page(sessionId, root, index, ctx = {}) {
-      if (!HEX32.test(root ?? '') || !nat(index, MAX_PAGES - 1)) fail('INVALID_ARGUMENT');
-      let e = await entry(sessionId, ctx, false);
-      if (e.root !== root) e = await entry(sessionId, ctx, true); // a cache miss/expiry rebuilds; the root must still match
+      if (!HEX32.test(sessionId ?? '') || !HEX32.test(root ?? '') || !nat(index, MAX_PAGES - 1)) fail('INVALID_ARGUMENT');
+      const expected = stamp(sessionId);
+      let e = await entry(sessionId, ctx, false, expected);
+      if (e.root !== root) e = await entry(sessionId, ctx, true, expected); // a cache miss/expiry rebuilds; the root must still match
+      assertCurrent(sessionId, expected);
       if (e.root !== root) fail('MANIFEST_STALE', 'terminal evidence changed since this manifest');
       if (index >= e.pages.length) fail('NOT_FOUND');
       return new RawJson(`{"version":"${PAGES_VERSION}","kind":"${kind}","sessionId":"${sessionId}","manifestRoot":"${root}","index":${index},"items":${e.pages[index]}}`);

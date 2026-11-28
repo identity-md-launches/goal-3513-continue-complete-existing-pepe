@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { ChainIndexer } from '../../services/indexer/index.mjs';
+import { PaidRuntime } from '../../backend/runtime/index.mjs';
+import { Settlement } from '../../services/settlement/index.mjs';
+import { SessionStore } from '../../backend/store/index.mjs';
 import { fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -89,7 +94,7 @@ function peerNet(clock, chain) {
   return { fetch, routes, link, server, peers };
 }
 
-export async function lifecycle(dir, publicRoot) {
+export async function lifecycle(dir, publicRoot, { recovery = false } = {}) {
   const epoch = epochOf(1_795_900_000);
   const week = epochWindow(epoch);
   const genesis = week.start + 3600;
@@ -158,19 +163,21 @@ export async function lifecycle(dir, publicRoot) {
       '/v1/approvals/relay': request => { checkDomain(request); return { allowed: relayAllowed }; },
     });
     const attestations = [];
+    let attestHook;
     net.server('eligibility', {
       '/v1/eligibility/player': request => { const facts = checkDomain(request); assert.equal(facts.wallet, player.address); return { allowed: eligible }; },
       '/v1/eligibility/assess': request => { checkDomain(request); return {
-        decision: 'approved', expiresAt: week.end, providerId: 'fixture', assessmentId: 'fixture-eligibility',
+        decision: 'approved', expiresAt: epochWindow(epochOf(Math.floor(now / 1000))).end, providerId: 'fixture', assessmentId: 'fixture-eligibility',
         evidenceHash: keccakText('test evidence'), ageAtLeast: 18, jurisdiction: 'US',
         assessments: { age: 'approved', location: 'approved', sanctions: 'approved' },
       }; },
       '/v1/eligibility/verify': request => { checkDomain(request); return { allowed: eligible }; },
       '/v1/eligibility/score': request => { checkDomain(request); return { allowed: eligible }; },
-      '/v1/eligibility/attest': request => {
+      '/v1/eligibility/attest': async request => {
         const input = checkDomain(request);
         assert.equal(input.role, request.peer);
         attestations.push(input);
+        await attestHook?.(input);
         return { allowed: roleEligible };
       },
     });
@@ -292,13 +299,13 @@ export async function lifecycle(dir, publicRoot) {
       const quote = await b.call('/v1/admission/quote', { action, sku });
       assert.equal(quote.status, 200, quote.body);
       await chain.approve(player, ledger, tokens * UNIT);
-      await chain.buy(player, ledger, quote.data);
+      return { quote: quote.data, receipt: await chain.buy(player, ledger, quote.data) };
     }
     await buy(playerBrowser, 2, 7, 5n);
     await playerBrowser.login(3, 21);
     await buy(playerBrowser, 3, 21, 10n);
     await playerBrowser.login(1, 0);
-    await buy(playerBrowser, 1, 0, 1n);
+    const game = await buy(playerBrowser, 1, 0, 1n);
     await chain.finalize();
     now = (Number((await chain.rpc('eth_getBlockByNumber', ['latest', false])).timestamp) + 1) * 1000;
     await app.jobs.sync();
@@ -372,6 +379,20 @@ export async function lifecycle(dir, publicRoot) {
     assert.equal(attestations.length, 1);
     roleEligible = true;
     move(5001);
+    if (recovery) {
+      const signedBefore = await replay.request('signatures');
+      attestHook = async () => {
+        await chain.advance(Math.floor(now / 1000) - 4);
+      };
+      try {
+        assert.deepEqual(await replay.request('step'), ['unavailable']);
+        assert.equal(await replay.request('signatures'), signedBefore, 'no KMS request with an unindexed head during approvals');
+      } finally {
+        attestHook = undefined;
+      }
+      await app.jobs.sync();
+      move(5001);
+    }
     assert.deepEqual(await replay.request('step'), ['verified']);
     assert.deepEqual(await score.request('step'), ['verified']);
     assert.equal(new Set(attestations.map(row => row.role)).size, 2);
@@ -410,6 +431,7 @@ export async function lifecycle(dir, publicRoot) {
     now = (week.end + 15) * 1000;
     await app.jobs.sync();
     await app.jobs.relay();
+    const settlementBlock = Number((await chain.rpc('eth_getBlockByNumber', ['latest'])).number);
     await chain.finalize();
     await app.jobs.relay();
     await app.jobs.sync();
@@ -421,6 +443,172 @@ export async function lifecycle(dir, publicRoot) {
     const expired = await returning.call('/v1/projections/inventory', { wallet: player.address });
     assert.equal(expired.data.data.royal.active, false, expired.body);
     assert.deepEqual(expired.data.data.skins, [0, 7], expired.body);
+
+    if (recovery) {
+      // Use the mounted coordinator and durable databases, injecting a lost ACK
+      // only after the real sink has committed its work.
+      const inspect = (file, sql) => {
+        const db = new DatabaseSync(join(dir, 'main', file + '.sqlite'), { readOnly: true });
+        try { return db.prepare(sql).all(); } finally { db.close(); }
+      };
+      const openAgain = async () => {
+        await app.close();
+        app = await start();
+        app.start({ schedule: false });
+      };
+      const attach = ChainIndexer.prototype.attachRecoverySinks;
+      const revoke = SessionStore.prototype.reconcileCanonicalRecovery;
+      const complete = SessionStore.prototype.completeCanonicalRecovery;
+      const settlementRevoke = Settlement.prototype.reconcileCanonicalRecovery;
+      const reveal = PaidRuntime.prototype.revealForVerifier;
+      let lose = 'revoke';
+      let capturedStore;
+      SessionStore.prototype.reconcileCanonicalRecovery = function (record) {
+        capturedStore = this;
+        assert.throws(() => this.prepareArchive(run.sessionId), { code: 'RETENTION_HOLD' });
+        const result = revoke.call(this, record);
+        if (lose === 'revoke') throw new Error('Fixture lost revoke ACK');
+        return result;
+      };
+      SessionStore.prototype.completeCanonicalRecovery = function (record) {
+        capturedStore = this;
+        const result = complete.call(this, record);
+        assert.throws(() => this.pruneArchivedOperations(run.sessionId, '0x' + '00'.repeat(32)), { code: 'RETENTION_HOLD' });
+        if (lose === 'complete') throw new Error('Fixture lost completion ACK');
+        return result;
+      };
+      const lastRecovery = () => inspect('indexer', 'SELECT * FROM recoveries ORDER BY generation DESC LIMIT 1')[0];
+      const ackCount = () => inspect('indexer', 'SELECT * FROM recovery_acks WHERE recovery_id=(SELECT id FROM recoveries ORDER BY generation DESC LIMIT 1)').length;
+      try {
+        const originalHeight = Number((await chain.rpc('eth_getBlockByNumber', ['finalized'])).number);
+        await chain.rewind(settlementBlock - 1);
+        await chain.advance(week.end + 10);
+        await app.jobs.sync();
+        const recoveryId = lastRecovery().id;
+        assert.equal(inspect('store', 'SELECT id FROM canonical_recoveries')[0]?.id, recoveryId, 'store revoke committed before lost ACK');
+        assert.equal(inspect('store', 'SELECT * FROM settled_epochs').length, 0);
+        assert.equal(lastRecovery().status, 'pending');
+        await readiness(browserFor(), false);
+
+        lose = 'complete';
+        await openAgain();
+        await app.jobs.sync();
+        await app.jobs.probe();
+        assert.equal(lastRecovery().status, 'pending');
+        assert.equal(inspect('store', 'SELECT complete FROM canonical_recoveries')[0].complete, 1);
+        assert.equal(ackCount(), 7);
+        await readiness(browserFor(), false);
+
+        lose = null;
+        await openAgain();
+        await app.jobs.sync();
+        await app.jobs.probe();
+        assert.equal(lastRecovery().status, 'done');
+        assert.equal(ackCount(), 8);
+        await readiness(browserFor(), true);
+        assert.throws(() => capturedStore.prepareArchive(run.sessionId), { code: 'RETENTION_HOLD' });
+
+        // Use authenticated real peer requests on opposite sides of the reorg.
+        // One peer has a cached manifest while another build holds an old export.
+        const peer = role => createPeerClient({ baseUrl: 'https://runtime.test', selfId: role, peerId: 'runtime',
+          secret: runtimePeers[role].secret, clock, fetchImpl: net.fetch });
+        const replayPeer = peer('replay-verifier');
+        const scorePeer = peer('score-authority');
+        const evidence = '/v1/verifier/sessions/' + run.sessionId + '/evidence';
+        const loaded = Promise.withResolvers(), resume = Promise.withResolvers();
+        let holdFill = false;
+        PaidRuntime.prototype.revealForVerifier = async function (...args) {
+          const out = await reveal.apply(this, args);
+          // Add fixture-only diagnostic history to reach the existing page threshold.
+          out.runtimeEvents = Array.from({ length: 512 }, (_, index) => ({ index, detail: 'fixture diagnostic history' }));
+          if (holdFill) {
+            loaded.resolve();
+            await resume.promise;
+          }
+          return out;
+        };
+        const { manifestRoot, manifest } = await replayPeer.request('GET', evidence + '/manifest');
+        assert.ok(manifest.pages.length > 0);
+        await replayPeer.request('GET', evidence + '/' + manifestRoot + '/0');
+        holdFill = true;
+        const pending = assert.rejects(scorePeer.request('GET', evidence + '/manifest'), { code: 'UNAVAILABLE' });
+        try {
+          await Promise.race([loaded.promise, pending.then(() => { throw new Error('Pager fill did not reach the export barrier'); })]);
+          // Remove the seed and its signed score while keeping the purchase block.
+          const gameBlock = Number(game.receipt.blockNumber);
+          await chain.rewind(gameBlock);
+          await chain.advance(week.end + 20, { minHeight: originalHeight });
+          now = (week.end + 30) * 1000;
+          Settlement.prototype.reconcileCanonicalRecovery = undefined;
+          await app.jobs.sync();
+          await app.jobs.probe();
+          assert.equal(lastRecovery().status, 'pending');
+          await readiness(browserFor(), false);
+          await assert.rejects(replayPeer.request('GET', evidence + '/' + manifestRoot + '/0'), { code: 'UNAVAILABLE' });
+        } finally {
+          resume.resolve();
+          await pending;
+          PaidRuntime.prototype.revealForVerifier = reveal;
+          Settlement.prototype.reconcileCanonicalRecovery = settlementRevoke;
+        }
+        ChainIndexer.prototype.attachRecoverySinks = function ({ settlement, ...sinks }) {
+          return attach.call(this, sinks);
+        };
+        await openAgain();
+        await app.jobs.sync();
+        assert.equal(lastRecovery().status, 'pending');
+        await readiness(browserFor(), false);
+        ChainIndexer.prototype.attachRecoverySinks = attach;
+        await openAgain();
+        await app.jobs.sync();
+        await app.jobs.probe();
+        assert.equal(lastRecovery().status, 'done');
+        assert.equal(inspect('store', 'SELECT * FROM replay_quarantines').length, 1);
+        assert.equal((await browserFor().call('/v1/settlement/runs/' + run.sessionId)).data.status, 'orphaned');
+        await assert.rejects(replayPeer.request('GET', evidence + '/manifest'), { code: 'REORGED' });
+        await readiness(browserFor(), true);
+
+        // Re-mine the actual same purchase transaction on a different branch.
+        await chain.rewind(Number(game.receipt.blockNumber) - 1);
+        const remined = await chain.buy(player, ledger, game.quote);
+        assert.equal(remined.logs[0].transactionHash, game.receipt.logs[0].transactionHash);
+        assert.notEqual(remined.blockHash, game.receipt.blockHash);
+        await chain.advance(week.end + 40, { minHeight: originalHeight });
+        now = (week.end + 50) * 1000;
+        await app.jobs.sync();
+        assert.equal(lastRecovery().status, 'done');
+        const occurrence = inspect('store', 'SELECT body,replay_eligible FROM canonical_purchases WHERE entry_id=1')[0];
+        assert.equal(JSON.parse(occurrence.body).blockHash, remined.blockHash);
+        assert.equal(occurrence.replay_eligible, 0);
+        await assert.rejects(replayPeer.request('GET', evidence + '/' + manifestRoot + '/0'), { code: 'REORGED' });
+        await readiness(browserFor(), true);
+
+        const newPlayer = browserFor();
+        await newPlayer.login(1, 0);
+        const unexposed = await buy(newPlayer, 1, 0, 1n);
+        await chain.finalize();
+        now = Math.max(now, (Number((await chain.rpc('eth_getBlockByNumber', ['latest'])).timestamp) + 1) * 1000);
+        await app.jobs.sync();
+        await chain.rewind(Number(unexposed.receipt.blockNumber) - 1);
+        const replacement = await chain.buy(player, ledger, unexposed.quote);
+        await chain.finalize();
+        await app.jobs.sync();
+        assert.equal(lastRecovery().status, 'done');
+        assert.notEqual(replacement.blockHash, unexposed.receipt.blockHash);
+        const admitted = inspect('store', 'SELECT body,replay_eligible FROM canonical_purchases WHERE entry_id=2')[0];
+        assert.equal(JSON.parse(admitted.body).blockHash, replacement.blockHash);
+        assert.equal(admitted.replay_eligible, 1);
+        const started = await newPlayer.call('/v1/runs/start', { entryId: '2', requestId: 'remine-start' });
+        assert.equal(started.status, 200, started.body);
+      } finally {
+        ChainIndexer.prototype.attachRecoverySinks = attach;
+        PaidRuntime.prototype.revealForVerifier = reveal;
+        Settlement.prototype.reconcileCanonicalRecovery = settlementRevoke;
+        SessionStore.prototype.reconcileCanonicalRecovery = revoke;
+        SessionStore.prototype.completeCanonicalRecovery = complete;
+      }
+      console.log('PASS assembled SQLite recovery with lost revoke and completion ACKs, missing sink, settlement rollback, seed/purchase reorgs, re-mining, stale page/build refusal and quarantine');
+    }
 
     console.log('PASS local chain-1 EVM: signed purchases, independent role processes and witness, two attestations, relay, full pot, Royal revive and expiry, persistent skin');
     console.log('PASS readiness and backpressure: missing settings, approvals, storage, witness, custody, signer, eligibility, broadcast and pre-ACK concurrency');

@@ -29,6 +29,7 @@ export function createInternalHandler({ runtime, witness, peerConfig, clock, pag
   // Terminal evidence leaves only as an immutable manifest plus hash-committed pages, each response < 1 MiB.
   // The pager is keyed by (session, verifier peer) because the export names the verifier it was revealed to.
   const runtimePager = runtime ? createEvidencePager({ kind: 'runtime', ...(clock ? { clock } : {}), ...pager,
+    version: runtime.evidenceVersion,
     load: (id, ctx) => runtime.revealForVerifier(id, credential(ctx.peer)) }) : null;
   const witnessPager = witness ? createWitnessPager(witness, { ...(clock ? { clock } : {}), ...pager }) : null;
   const SID = '(0x[0-9a-f]{64})', ROOT = '(0x[0-9a-f]{64})', IDX = '(0|[1-9][0-9]{0,3})';
@@ -44,6 +45,11 @@ export function createInternalHandler({ runtime, witness, peerConfig, clock, pag
     }) },
     { method: 'GET', path: new RegExp(`^/v1/witness/sessions/${SID}/pages/${ROOT}/${IDX}$`), peers: ids('witness-reader'), run: safe(({ peer, params }) => {
       if (!witnessPager) fail('UNAVAILABLE'); return witnessPager.page(params[0], params[1], Number(params[2]), { peer });
+    }) },
+    { method: 'GET', path: new RegExp(`^/v1/verifier/sessions/${SID}/canonical$`), peers: ids('verifier'), run: safe(({ peer, params }) => {
+      credential(peer);
+      if (!runtime?.assertAttestable) fail('UNAVAILABLE');
+      return runtime.assertAttestable(params[0]);
     }) },
     // Legacy single-response export: still authenticated and bounded to 4 MiB (UNAVAILABLE above); verifiers use the pages.
     { method: 'GET', path: /^\/v1\/verifier\/sessions\/(0x[0-9a-f]{64})\/evidence$/, peers: ids('verifier'), run: safe(({ peer, params }) => {

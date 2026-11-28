@@ -130,5 +130,5 @@ export async function verifyTerminal({ sessionId, runtime, witness, chain, confi
   const domain = { chainId, ledger: lower(ledger) };
   return Object.freeze({ sessionId, entryId: entry.entryId, score, domainSeparator: domainSeparator(domain), digest: scoreDigest(domain, score), terminalRoot,
     replayHash: terminal.replayHash, stateHash: terminal.stateHash, finalTick: terminal.finalTick, reason: terminal.reason, distanceMm: state.distanceMm,
-    distanceMeters, royalUsed, anchor: witness.anchor, witnessedEvents: events.length, seedBlock: { number: seedBlockNumber, hash: fin.hash } });
+    distanceMeters, royalUsed, entryBlock: { number: entry.entryBlock, hash: entry.entryBlockHash }, anchor: witness.anchor, witnessedEvents: events.length, seedBlock: { number: seedBlockNumber, hash: fin.hash } });
 }

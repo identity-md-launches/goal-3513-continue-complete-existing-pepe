@@ -9,7 +9,7 @@ import { LiveWitness } from './witness.mjs';
 import { AttestationService } from './service.mjs';
 import { createPeerClient, createPublicClient, createRuntimeEvidenceClient, createRemoteSigner, createWitnessRecordClient, listen } from './transport.mjs';
 
-export function buildRole(role, { env = process.env, fetchImpl, readFile } = {}) {
+export function buildRole(role, { env = process.env, fetchImpl, readFile, beforeSign } = {}) {
   const loaded = loadRoleConfig(role, env, readFile);
   if (!loaded.ok) return { status: 'unavailable', role, missing: loaded.missing };
   const c = loaded.config;
@@ -18,7 +18,11 @@ export function buildRole(role, { env = process.env, fetchImpl, readFile } = {})
   const chain = chainFromConfig({ ...c, arcade: c.ledger }, { fetchImpl });
   const domain = { chainId: c.chainId, ledger: c.ledger };
   const runtime = createRuntimeEvidenceClient(peer(c.runtime), { domain });
-  const signDigest = createRemoteSigner(peer(c.signer), c.signer.keyId);
+  const remoteSign = createRemoteSigner(peer(c.signer), c.signer.keyId);
+  const signDigest = async (digest, verified, checkCanonical) => {
+    await beforeSign?.(digest, verified, checkCanonical);
+    return remoteSign(digest);
+  };
   const reservations = new ScoreReservationStore(join(c.dataDir, `${role}-reservations.sqlite`), { role, domainSeparator: domainSeparator({ chainId: c.chainId, ledger: c.ledger }) });
   let witness = null, witnessSource;
   if (role === 'replay-verifier') { witness = new LiveWitness(join(c.dataDir, 'witness.sqlite')); witnessSource = witness; }

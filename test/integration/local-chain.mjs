@@ -25,7 +25,7 @@ export async function localChain(timestamp) {
   const state = vm.stateManager;
   await state.putCode(addr(MAINNET_IMD), hexToBytes(fixture.runtimeBytecode));
   const blocks = [], receipts = new Map(), transactions = new Map();
-  let finalized = 0, queue = Promise.resolve();
+  let finalized = 0, branch = 0, queue = Promise.resolve();
   const tip = () => blocks.at(-1);
   const serialized = task => {
     const result = queue.then(task);
@@ -34,7 +34,7 @@ export async function localChain(timestamp) {
   };
   function header(time) {
     return createBlock({ header: { number: BigInt(blocks.length), timestamp: BigInt(time),
-      parentHash: tip()?.block.hash(), baseFeePerGas: base, gasLimit: 30_000_000n } }, { common });
+      parentHash: tip()?.block.hash(), extraData: hexToBytes('0x' + branch.toString(16).padStart(8, '0')), baseFeePerGas: base, gasLimit: 30_000_000n } }, { common });
   }
   async function append(block, tx, result) {
     const root = await state.getStateRoot();
@@ -153,11 +153,29 @@ export async function localChain(timestamp) {
   }
   return {
     rpc, network, deploy, finalize,
+    async rewind(height) {
+      await serialized(async () => {
+        assert.ok(blocks[height]);
+        for (const { summary } of blocks.splice(height + 1)) {
+          for (const hash of summary.transactions) {
+            receipts.delete(hash);
+            transactions.delete(hash);
+          }
+        }
+        finalized = Math.min(finalized, height);
+        branch++;
+        await state.setStateRoot(tip().root);
+      });
+    },
     async fund(signer) {
       await state.putAccount(addr(signer.address), createAccount({ balance: 10n ** 20n }));
       tip().root = await state.getStateRoot();
     },
-    async advance(to) { await append(header(to)); await finalize(); },
+    async advance(to, { minHeight = 0 } = {}) {
+      while (blocks.length < minHeight - 3) await append(header(Number(tip().block.header.timestamp) + 1));
+      await append(header(to));
+      await finalize();
+    },
     async tokenRead(name, types = [], values = []) {
       return BigInt(decodeSingle('uint256', await rpc('eth_call', [{ to: MAINNET_IMD, data: encodeCall(name + '(' + types.join(',') + ')', types, values) }, 'latest'])));
     },

@@ -192,6 +192,10 @@ export function createRuntimeEvidenceClient(peer, opts = {}) {
       return out.document;
     },
     async index(page) { return peer.request('POST', '/v1/verifier/terminal', page); },
+    async assertAttestable(id) {
+      if (!SESSION.test(id)) fail('INVALID_ARGUMENT');
+      if ((await peer.request('GET', '/v1/verifier/sessions/' + id + '/canonical')).ok !== true) fail('UNAVAILABLE');
+    },
   });
 }
 /** In-process adapter for a PaidRuntime instance (same host deployments and tests). */

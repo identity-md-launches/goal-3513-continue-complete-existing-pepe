@@ -143,3 +143,5 @@ See [integration verification](AUDIT.md) for the remaining launch blockers and t
 - Local fixture chain receipts now carry `transactionIndex`, required by the indexer's complete-block receipt audit.
 - Integration lifecycle reads the sealed witness record through the paginated manifest/page client (`createWitnessRecordClient`), replacing the removed single-response route.
 - Result: `node test/integration/check.mjs` exits 0 on local chain-1 EVM. Mainnet fork NOT RUN (no `IMD_FORK_RPC`); live Sepolia NOT RUN (blocked: requester-designated token/operators/receipts absent). Artifacts and `web/js/chain/pinned.mjs` were not regenerated in this run; no deployment descriptors written.
+
+See [assembled canonical recovery](ASSEMBLED-RECOVERY.md) for the running application's recovery gates, offline evidence and storage and provider assumptions.

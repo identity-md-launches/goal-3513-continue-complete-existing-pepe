@@ -32,6 +32,17 @@ export function createChainEvidence({ quorum, arcade }) {
       return { entryId: id.toString(), wallet: lower(e.wallet), epoch: String(e.epoch), royal: e.royal, seedCommitment: e.seedCommitment, rulesHash: e.rulesHash,
         nonce: String(d.args.nonce), entryBlock: String(entryBlock), entryBlockHash: block.hash, headNumber: head.number };
     },
+    async assertAnchors({ entryBlock, seedBlock }) {
+      const head = await quorum.finalizedHead();
+      if (Number(seedBlock.number) > head.number) fail('SEED_NOT_FINAL');
+      const [entry, seed] = await Promise.all([
+        quorum.blockByNumber(Number(entryBlock.number)),
+        quorum.blockByNumber(Number(seedBlock.number)),
+      ]);
+      if (entry.hash !== entryBlock.hash) fail('ENTRY_REORGED');
+      if (seed.hash !== seedBlock.hash) fail('SEED_REORGED');
+      if ((await quorum.blockByNumber(head.number)).hash !== head.hash) fail('CHAIN_UNAVAILABLE');
+    },
     async finalizedBlock(n) {
       const head = await quorum.finalizedHead();
       if (n > head.number) return null;

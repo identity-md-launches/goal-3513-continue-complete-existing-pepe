@@ -1,7 +1,6 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { epochWindow, isHex } from '../../backend/protocol/index.mjs';
+import { epochWindow } from '../../backend/protocol/index.mjs';
 import { buildRole } from '../verifier/main.mjs';
 import { PREFIX } from '../verifier/config.mjs';
 import { createPeerClient } from '../verifier/transport.mjs';
@@ -15,19 +14,11 @@ export function createRoleProcess(role, config, { fetchImpl = globalThis.fetch, 
   const env = config.verifierEnv;
   if (!env || Object.keys(config).some(key => !['verifierEnv', 'approvals', 'eligibility'].includes(key)) ||
       Object.keys(env).some(key => !key.startsWith(prefix))) throw new Error('Role configuration must contain exactly one verifier role');
-  const signerBase = new URL(env[prefix + 'SIGNER_URL']);
-  const signerUrl = signerBase.origin + signerBase.pathname.replace(/\/$/, '') + '/v1/sign';
   const approval = createPeerClient({ ...config.approvals, fetchImpl, clock });
   const eligibility = createPeerClient({ ...config.eligibility, fetchImpl, clock });
   if (!approval || !eligibility) throw new Error('Role approval and eligibility peers required');
-  const scope = new AsyncLocalStorage();
-  const service = buildRole(role, { env, readFile, fetchImpl: async (url, init) => {
-    if (String(url) === signerUrl) {
-      const sessionId = scope.getStore();
-      const { digest, keyId } = JSON.parse(init.body);
-      if (!isHex(sessionId, 32) || !isHex(digest, 32) || keyId !== env[prefix + 'SIGNER_KEY_ID']) {
-        throw new Error('Unbound score signing request');
-      }
+  const service = buildRole(role, { env, readFile, fetchImpl,
+    async beforeSign(digest, { sessionId }, checkCanonical) {
       const domain = { chainId: Number(env[prefix + 'CHAIN_ID']), ledger: env[prefix + 'LEDGER'].toLowerCase() };
       const report = await approval.request('POST', '/v1/approvals/report', { domain, input: {} });
       const now = clock();
@@ -38,10 +29,10 @@ export function createRoleProcess(role, config, { fetchImpl = globalThis.fetch, 
       const result = await eligibility.request('POST', '/v1/eligibility/attest', {
         domain, input: { role, sessionId, digest },
       });
-      if (result?.allowed !== true || clock() >= report.expiresAtMs) throw new Error('Score eligibility unavailable');
-    }
-    return fetchImpl(url, init);
-  } });
+      if (result?.allowed !== true) throw new Error('Score eligibility unavailable');
+      await checkCanonical();
+      if (clock() >= report.expiresAtMs) throw new Error('Score signing approvals expired');
+    } });
   if (service.status !== 'ready') throw new Error('Role settings incomplete');
   const c = service.config;
   const credentials = [config.approvals.secret, config.eligibility.secret, c.runtime.secret, c.signer.secret,
@@ -97,7 +88,7 @@ export function createRoleProcess(role, config, { fetchImpl = globalThis.fetch, 
     for (const { id, deadline } of queue.prepare('SELECT id,deadline FROM runs WHERE retry<=? ORDER BY retry,id LIMIT 5').all(now)) {
       if (clock() >= deadline) continue;
       try {
-        const result = await scope.run(id, () => service.service.attest(id));
+        const result = await service.service.attest(id);
         statuses.push(result.status);
         if (['verified', 'rejected'].includes(result.status)) {
           queue.prepare('DELETE FROM runs WHERE id=?').run(id);

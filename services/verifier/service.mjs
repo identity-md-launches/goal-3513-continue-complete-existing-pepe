@@ -1,6 +1,7 @@
 // Role-separated attestation services. A process holds exactly ONE signing adapter: replay-verifier OR
 // score-authority. Each reserves (domainSeparator, sessionId) -> digest durably before any signing call,
 // verifies the address recovered from the returned signature, and publishes only public evidence.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { DatabaseSync } from 'node:sqlite';
 import { createReplayVerifierAdapter, createScoreAuthorityAdapter, assertServiceRoles, checkSignatureShape } from '../../backend/protocol/signer.mjs';
 import { recoverAddress } from '../../backend/admission/secp256k1.mjs';
@@ -13,7 +14,7 @@ export const PUBLIC_STATUSES = Object.freeze(['verified', 'incomplete', 'withhel
 const WITHHELD = ['SESSION_NOT_LIVE', 'TERMINAL_UNSEALED', 'WITNESS_UNSEALED'];
 
 export class AttestationService {
-  #role; #adapter; #address; #db; #runtime; #witness; #chain; #config; #peer; #replayVerifier; #reserve;
+  #role; #adapter; #address; #db; #runtime; #witness; #chain; #config; #peer; #replayVerifier; #verified = new AsyncLocalStorage();
   /**
    * role: 'replay-verifier' | 'score-authority'
    * signDigest: the ONE signing callback (remote KMS) for this role's key; address: its expected signer address.
@@ -28,11 +29,11 @@ export class AttestationService {
     if (!evidenceDbPath || evidenceDbPath === ':memory:') fail('DURABLE_EVIDENCE_REQUIRED');
     if (!isHex(config?.ledger, 20) || ![1, 11155111].includes(config?.chainId)) fail('CONFIG_INVALID', 'chainId/ledger');
     const make = role === 'replay-verifier' ? createReplayVerifierAdapter : createScoreAuthorityAdapter;
-    const reserved = new Set(); // digests whose durable claim returned in THIS process; checked before every KMS call
-    this.#reserve = async request => { const stored = await reservations.claimScore(request); if (stored?.digest === request.digest) reserved.add(stored.digest); return stored; };
-    this.#adapter = make({ address, claimScore: r => this.#reserve(r), signDigest: async d => {
-      if (!reserved.has(d)) fail('RESERVATION_REQUIRED'); // never reach the KMS without a durable claim
-      return signDigest(d);
+    this.#adapter = make({ address, claimScore: request => reservations.claimScore(request), signDigest: async digest => {
+      const verified = this.#verified.getStore();
+      if (verified?.digest !== digest) fail('RESERVATION_REQUIRED');
+      await this.#checkCanonical(verified);
+      return signDigest(digest, verified, () => this.#checkCanonical(verified));
     } });
     assertServiceRoles([this.#adapter]);
     if (role === 'score-authority') {
@@ -44,9 +45,7 @@ export class AttestationService {
     this.#db = new DatabaseSync(evidenceDbPath);
     this.#db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS public_evidence(session_id TEXT PRIMARY KEY, status TEXT NOT NULL, body TEXT NOT NULL, digest TEXT, updated_ms INTEGER NOT NULL);`);
-    this.#clearReservation = d => reserved.delete(d);
   }
-  #clearReservation;
   get role() { return this.#role; }
   get address() { return this.#address; }
   close() { this.#db.close(); }
@@ -76,6 +75,19 @@ export class AttestationService {
     return p;
   }
 
+  async #checkCanonical(v) {
+    if (this.#chain.assertAnchors) await this.#chain.assertAnchors(v);
+    else {
+      const [entry, seed] = await Promise.all([
+        this.#chain.finalizedBlock(Number(v.entryBlock.number)),
+        this.#chain.finalizedBlock(Number(v.seedBlock.number)),
+      ]);
+      if (entry?.finalized !== true || entry.hash !== v.entryBlock.hash) fail('ENTRY_REORGED');
+      if (seed?.finalized !== true || seed.hash !== v.seedBlock.hash) fail('SEED_REORGED');
+    }
+    await this.#runtime.assertAttestable?.(v.sessionId);
+  }
+
   /** Verify independently, reserve exactly one digest, sign once, check the signer, publish. */
   async attest(sessionId) {
     sessionId = String(sessionId).toLowerCase();
@@ -93,10 +105,8 @@ export class AttestationService {
       return this.#publish(sessionId, { sessionId, role: this.#role, status, reason: code });
     }
     const domain = this.#config;
-    let signed;
-    try {
-      signed = await this.#adapter.signScore(domain, v.score, { terminalRoot: v.terminalRoot });
-    } finally { this.#clearReservation(v.digest); }
+    const signed = await this.#verified.run(v, () => this.#adapter.signScore(domain, v.score, { terminalRoot: v.terminalRoot }));
+    await this.#checkCanonical(v);
     if (signed.digest !== v.digest) fail('SCORE_CONFLICT');
     const recovered = recoverAddress(v.digest, signed.signature);
     if (recovered !== this.#address) {

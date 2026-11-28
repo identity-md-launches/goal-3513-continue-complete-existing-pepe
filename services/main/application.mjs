@@ -2,6 +2,7 @@ import { mkdir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AdmissionService, createSeedCustody } from '../../backend/admission/index.mjs';
 import { PaidRuntime, createRuntimeClock } from '../../backend/runtime/index.mjs';
+import { SEED_BLOCK_OFFSET } from '../../backend/protocol/index.mjs';
 import { RULES_HASH } from '../../backend/protocol/rules.mjs';
 import { ApiError, createApi } from '../api/index.mjs';
 import { createPaidGate } from '../api/readiness.mjs';
@@ -144,7 +145,24 @@ export async function createApplication(config = {}, {
       arcadeCodeHash: config.arcadeCodeHash, verifierCodeHash: config.verifierCodeHash, rpc: indexConfig.providers, fetchImpl });
     const proofs = createProofs();
     const timeSource = createRuntimeClock({ initialUnixMs: clock(), wallClock: clock, monotonicClock });
-    const store = own(timeSource.openStore(db('store'), { purchaseContract: deployment.arcade, authorize: proofs.authorize }));
+    let indexer;
+    const canonicalReady = () => accepting && indexer?.canonicalStatus().ready === true;
+    function assertCanonicalReady() {
+      if (!canonicalReady()) throw new ApiError('UNAVAILABLE');
+    }
+    async function assertCurrentHead() {
+      assertCanonicalReady();
+      if ((await indexer.getFinalizedHead()).status !== 'agreed') throw new ApiError('UNAVAILABLE');
+      assertCanonicalReady();
+    }
+    const send = chain.send.bind(chain);
+    chain.send = async attempt => {
+      await assertCurrentHead();
+      return send(attempt);
+    };
+    const store = own(timeSource.openStore(db('store'), {
+      purchaseContract: deployment.arcade, authorize: proofs.authorize, canonicalGuard: canonicalReady,
+    }));
     const admissionKms = operator.client(config.admissionSigner.peer);
     const relayKms = operator.client(config.relaySigner.peer);
     const sign = createRemoteSigner(admissionKms, config.admissionSigner.keyId);
@@ -152,12 +170,12 @@ export async function createApplication(config = {}, {
     const admission = own(new AdmissionService({
       databasePath: db('admission'), ledger: deployment.arcade, rulesHash: RULES_HASH,
       authority: { role: 'admission-authority', address: deployment.roles.admissionAuthority,
-        async sign(digest) { await assertReady(); return sign(digest); } },
+        async sign(digest) { await assertReady(); await assertCurrentHead(); return sign(digest); } },
       policySource: operator.policySource, evidenceProvider: operator.evidenceProvider,
       finalitySource: { getFinalizedHead: () => indexer.getFinalizedHead() },
       seedCustody: createSeedCustody({ keyProvider: operator.keyProvider }), clock: () => Math.floor(clock() / 1000),
     }));
-    const indexer = own(new ChainIndexer({ config: indexConfig, quorum, clock, sinks: { store: proofs.indexerSink(store), admission } }));
+    indexer = own(new ChainIndexer({ config: indexConfig, quorum, clock }));
     const witness = proofs.witness(createWitnessClient(operator.client(config.witness)));
     const witnessRecord = createWitnessRecordClient(operator.client(config.witnessRecord));
     const authority = createPublicClient({ baseUrl: config.authorities.score, fetchImpl });
@@ -182,7 +200,7 @@ export async function createApplication(config = {}, {
         const signerHealthy = (value, address) => value?.ok === true && value.signer?.toLowerCase() === address.toLowerCase();
         const health = (value, role, address) => value?.role === role && signerHealthy(value, address);
         const infrastructure = valid(storage) === true;
-        const components = accepting && config.relayBroadcast === true && chainReady && now - checkedAt <= indexConfig.staleAfterMs &&
+        const components = accepting && config.relayBroadcast === true && chainReady && canonicalReady() && now - checkedAt <= indexConfig.staleAfterMs &&
           recovered && valid(witnessed) === true && runtime.admissionReady && typeof valid(custodyStatus) === 'string' &&
           signerHealthy(valid(admissionKey), deployment.roles.admissionAuthority) &&
           signerHealthy(valid(relayKey), config.relaySigner.address) && health(valid(a), 'score-authority', deployment.roles.scoreAuthority) &&
@@ -196,11 +214,11 @@ export async function createApplication(config = {}, {
     async function assertReady() {
       const report = await readyReport();
       const now = clock();
-      if (!Number.isSafeInteger(report.expiresAtMs) || report.expiresAtMs <= now || report.expiresAtMs > now + 30000 ||
+      if (!canonicalReady() || !Number.isSafeInteger(report.expiresAtMs) || report.expiresAtMs <= now || report.expiresAtMs > now + 30000 ||
           APPROVALS.some(key => report.checks[key] !== true)) throw new ApiError('PAID_DISABLED');
     }
     const readiness = { check: readyReport, async assertAllowed(session) {
-      try { await assertReady(); return await operator.allowPlayer(session); } catch { return false; }
+      try { await assertReady(); return await operator.allowPlayer(session) === true && canonicalReady(); } catch { return false; }
     } };
     const runtime = own(new PaidRuntime({
       runtimeDbPath: db('runtime'), store, purchaseContract: deployment.arcade, chain: indexer, witness, timeSource,
@@ -214,10 +232,12 @@ export async function createApplication(config = {}, {
           return session;
         },
         async resolveEntry(input) {
+          assertCanonicalReady();
           const entry = await resolver.resolveEntry(input);
           if (entry) {
-            const block = await indexer.finalizedBlock(BigInt(entry.entryBlock) + 2n);
-            if (!block?.finalized) throw new ApiError('SEED_NOT_READY');
+            const block = await indexer.finalizedBlock(BigInt(entry.entryBlock) + BigInt(SEED_BLOCK_OFFSET));
+            if (!block?.finalized || block.hash !== entry.seedBlockHash) throw new ApiError('SEED_NOT_READY');
+            assertCanonicalReady();
             proofs.seed(entry, block);
           }
           return entry;
@@ -237,9 +257,42 @@ export async function createApplication(config = {}, {
         return time;
       } },
     }));
-    const runtimeApi = Object.fromEntries(['start', 'input', 'snapshot', 'disconnect', 'reconnect', 'refresh', 'finish', 'result',
-      'terminalIndex', 'revealForVerifier'].map(name => [name, (...args) => proofs.run(() => runtime[name](...args))]));
-    const runtimeReader = runtimeFromPaidRuntime(runtime, localReader);
+    const runtimeApi = Object.fromEntries(['start', 'input', 'snapshot', 'disconnect', 'reconnect', 'refresh', 'finish', 'result']
+      .map(name => [name, (...args) => proofs.run(() => runtime[name](...args))]));
+    function evidenceVersion(id) {
+      if (!accepting) throw new ApiError('UNAVAILABLE');
+      const version = indexer.canonicalVersion();
+      if (version === null) throw new ApiError('UNAVAILABLE');
+      if (id) {
+        const purchase = store.canonicalPurchase(BigInt(id).toString());
+        // Audited pre-upgrade purchases may predate the canonical occurrence registry.
+        if (purchase?.replayEligible === false || (!purchase && store.getSession(id).attestation_status === 'revoked')) {
+          throw new ApiError('REORGED');
+        }
+      }
+      return version;
+    }
+    runtimeApi.evidenceVersion = evidenceVersion;
+    runtimeApi.revealForVerifier = async (id, credential) => {
+      const version = evidenceVersion(id);
+      const result = await runtime.revealForVerifier(id, credential);
+      if (evidenceVersion(id) !== version) throw new ApiError('MANIFEST_STALE');
+      return result;
+    };
+    runtimeApi.terminalIndex = async (...args) => {
+      const version = evidenceVersion();
+      const result = await runtime.terminalIndex(...args);
+      if (evidenceVersion() !== version) throw new ApiError('MANIFEST_STALE');
+      return result;
+    };
+    runtimeApi.assertAttestable = async id => {
+      const version = evidenceVersion(id);
+      await assertCurrentHead();
+      if (evidenceVersion(id) !== version) throw new ApiError('MANIFEST_STALE');
+      if (store.getSession(id).state !== 'finished') throw new ApiError('TERMINAL_UNSEALED');
+      return { ok: true };
+    };
+    const runtimeReader = runtimeFromPaidRuntime(runtimeApi, localReader);
     const terminalSource = createVerifiedTerminalSource({
       config: { ...domain, authorityAddress: deployment.roles.scoreAuthority, replayVerifierAddress: deployment.roles.replayVerifier },
       runtime: runtimeReader, chain: chain.evidence, witness: witnessRecord, authority, replay,
@@ -250,23 +303,28 @@ export async function createApplication(config = {}, {
       path: db('settlement'), chain,
       sources: { runtime: runtimeReader, witness: witnessRecord, authority: publication(authority), replay: publication(replay),
         eligibility: { async check(input) {
-          try { await assertReady(); return await operator.allowScore(input); } catch { return false; }
+          try { await assertReady(); return await operator.allowScore(input) === true && canonicalReady(); } catch { return false; }
         } } },
       signer: { address: config.relaySigner.address, async signDigest(digest) {
         await assertReady();
         if (!await operator.allowBroadcast({ ...domain, signer: config.relaySigner.address })) throw new ApiError('PAID_DISABLED');
+        await assertCurrentHead();
         return relaySign(digest);
       } },
       limits: config.relayLimits, broadcast: config.relayBroadcast === true, allowMainnet: config.relayBroadcast === true,
       now: () => Math.floor(clock() / 1000),
       async approveBroadcast(input) {
-        try { await assertReady(); return await operator.allowBroadcast(input); } catch { return false; }
+        try { await assertReady(); return await operator.allowBroadcast(input) === true && canonicalReady(); } catch { return false; }
       },
     }));
+    indexer.attachRecoverySinks({ store: proofs.indexerSink(store), admission, projections, settlement });
     const admissionApi = Object.fromEntries(['requestChallenge', 'createSession', 'authenticateSession', 'requestAdmission'].map(name =>
       [name, async (...args) => {
-        if (name === 'requestChallenge' || name === 'createSession') await assertReady();
-        return admission[name](...args);
+        if (name === 'authenticateSession') return admission[name](...args);
+        await assertReady();
+        const result = await admission[name](...args);
+        assertCanonicalReady();
+        return result;
       }]));
     admissionApi.cleanup = () => admission.cleanup();
     api = finishApi({ admission: admissionApi, runtime: runtimeApi, indexer, readiness, startWitness: witness, peerConfig,
@@ -287,14 +345,14 @@ export async function createApplication(config = {}, {
         }
         const result = await indexer.syncOnce({ maxPages: Math.min(indexConfig.maxPagesPerSync, 2) });
         const projection = projections.sync({ limit: 500 });
-        chainReady = result.caughtUp && projection.caughtUp === true && !(indexer.status().outbox.pending > 0);
+        chainReady = result.caughtUp && projection.caughtUp === true && canonicalReady();
         checkedAt = clock();
       } catch (error) { chainReady = false; throw error; }
     }
     async function tickRuntime() { return proofs.run(() => runtime.tickAll()); }
     async function probe() {
       await runtime.probeWitness();
-      if (!recovered && chainReady) {
+      if (!recovered && chainReady && canonicalReady()) {
         try { await proofs.run(() => runtime.recover()); recovered = true; }
         catch (error) { onFault('recovery', componentCode(error.code)); }
       }

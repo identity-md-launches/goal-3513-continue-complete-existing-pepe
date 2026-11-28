@@ -6,8 +6,8 @@ import { buildSeedEvidence } from '../../backend/protocol/evidence.mjs';
 // request cannot leave reusable authorization behind for a later store write.
 export function createProofs() {
   const local = new AsyncLocalStorage();
-  const encode = facts => canonicalJSON(facts, 262144);
-  const key = (kind, facts) => kind + ':' + encode(facts);
+  const key = (kind, facts) => kind + ':' + canonicalJSON(facts,
+    kind === 'canonical-recovery' || kind === 'canonical-recovery-complete' ? 16 << 20 : 262144);
   function record(kind, facts) {
     const scope = local.getStore();
     if (!scope?.open) throw new Error('Proof used outside composition operation');
@@ -29,6 +29,18 @@ export function createProofs() {
         registerPurchase: p => run(() => {
           record('purchase', { ...p, key: purchaseKey(p) });
           return store.registerPurchase(p);
+        }),
+        reconcilePurchase: p => run(() => {
+          record('purchase', { ...p, key: purchaseKey(p) });
+          return store.reconcilePurchase(p);
+        }),
+        reconcileCanonicalRecovery: recovery => run(() => {
+          record('canonical-recovery', { recovery });
+          return store.reconcileCanonicalRecovery(recovery);
+        }),
+        completeCanonicalRecovery: recovery => run(() => {
+          record('canonical-recovery-complete', { recovery });
+          return store.completeCanonicalRecovery(recovery);
         }),
         markReorg: (entryKey, evidence) => run(() => {
           record('reorg', { entryKey, evidence });

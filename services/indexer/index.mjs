@@ -42,14 +42,13 @@ const decOf = (v, label = 'value') => {
 const limitOf = (n = 50) => { if (!Number.isSafeInteger(n) || n < 1 || n > PAGE_LIMIT) fail('INVALID_ARGUMENT', `limit must be 1..${PAGE_LIMIT}`); return n; };
 
 export class ChainIndexer {
-  #cfg; #q; #db; #sinks; #clock; #unit = null; #lastSync = null; #lastError = null; #started = false; #busy = null;
+  #cfg; #q; #db; #sinks; #clock; #unit = null; #lastSync = null; #lastError = null; #started = false; #busy = null; #suspect = false;
 
   /**
    * @param {object} o
    * @param {object} o.config  validateConfig() output or raw config
    * @param {ProviderQuorum} [o.quorum] defaults to JsonRpcClients built from config.providers
-   * @param {{store?, admission?}} [o.sinks] store: SessionStore-like (registerPurchase, markReorg, recordSettledEpoch);
-   *        admission: AdmissionService-like (recordAdmissionUse)
+   * @param {{store?, admission?}} [o.sinks] legacy optional store and admission sinks; attach all four recovery sinks before sync.
    * @param {() => number} [o.clock] milliseconds
    */
   constructor({ config, quorum, sinks = {}, clock = Date.now } = {}) {
@@ -68,8 +67,14 @@ export class ChainIndexer {
     const deliveries = this.#get("SELECT COUNT(*) AS n FROM outbox WHERE status='pending'").n;
     const blocked = this.#meta('recovery_blocked') ?? null;
     const auditPending = Number(this.#meta('receipt_audit_block') ?? this.#cfg.deploymentBlock - 1) < (this.#cursor()?.number ?? this.#cfg.deploymentBlock - 1);
-    const ready = this.#started && !blocked && !pending && !deliveries && !auditPending && !this.#lastError && this.#freshness().status === 'ok';
+    const ready = this.#started && !this.#suspect && !blocked && !pending && !deliveries && !auditPending && !this.#lastError && this.#freshness().status === 'ok';
     return { ready, pending, deliveries, blocked, auditPending };
+  }
+  /** Evidence-cache generation, available only while the coordinator is ready. */
+  canonicalVersion() {
+    return this.canonicalStatus().ready === true
+      ? this.#get('SELECT COALESCE(MAX(generation),0) AS n FROM recoveries').n
+      : null;
   }
   #requireReconciled() {
     const blocked = this.#meta('recovery_blocked');
@@ -150,12 +155,22 @@ export class ChainIndexer {
     try {
       const head = await this.#agreedHead();
       const cur = this.#cursor();
-      if (cur && head.number < cur.number) return { status: 'regressed', chainId: this.#cfg.chainId };
+      const version = this.canonicalVersion();
+      if (cur && head.number < cur.number) {
+        this.#suspect = true;
+        return { status: 'regressed', chainId: this.#cfg.chainId };
+      }
       this.#requireStarted();
       this.#requireReconciled();
-      if (!this.canonicalStatus().ready || cur.number !== head.number) fail('CANONICAL_NOT_READY');
-      if ((await this.#q.blockByNumber(cur.number)).hash !== cur.hash) fail('CANONICAL_MISMATCH', 'sync required before issuing admissions');
-      await this.#assertCanonical(head);
+      if (version === null) fail('CANONICAL_NOT_READY');
+      const canonical = await this.#q.blockByNumber(cur.number);
+      if (canonical.hash !== cur.hash || (cur.number === head.number && head.hash !== cur.hash)) {
+        if (this.#cursor().hash === cur.hash) this.#suspect = true;
+        fail('CANONICAL_MISMATCH', 'sync required before issuing admissions');
+      }
+      if (cur.number !== head.number || this.canonicalVersion() !== version || this.#cursor().hash !== cur.hash) {
+        fail('CANONICAL_NOT_READY');
+      }
       return { status: 'agreed', chainId: this.#cfg.chainId, blockNumber: head.number, blockHash: head.hash, timestamp: head.timestamp, observedAt: Math.floor(this.#clock() / 1000) };
     } catch (e) {
       return { status: e.code === 'RPC_DISAGREEMENT' ? 'disagreement' : e.code === 'WRONG_CHAIN' ? 'wrong-chain' : 'unavailable', chainId: this.#cfg.chainId, reason: e.code ?? 'ERROR' };
@@ -163,7 +178,10 @@ export class ChainIndexer {
   }
 
   async #assertCanonical(block) {
-    if ((await this.#q.blockByNumber(block.number)).hash !== block.hash) fail('CANONICAL_MISMATCH', 'block changed during read');
+    if ((await this.#q.blockByNumber(block.number)).hash !== block.hash) {
+      this.#suspect = true;
+      fail('CANONICAL_MISMATCH', 'block changed during read');
+    }
   }
 
   // ---------------------------------------------------------------- sync
@@ -175,7 +193,8 @@ export class ChainIndexer {
       try {
         const r = await this.#sync(maxPages);
         this.#lastError = null;
-        return r;
+        this.#suspect = false;
+        return { ...r, canonicalReady: this.canonicalStatus().ready };
       } catch (e) {
         this.#lastError = { code: e.code ?? 'ERROR', message: String(e.message).slice(0, 300), at: this.#clock() };
         await this.#drain({ reorgOnly: true });
@@ -242,7 +261,9 @@ export class ChainIndexer {
     }
     const delivery = await this.#drain();
     this.#lastSync = { blockNumber: cur.number, blockHash: cur.hash, head: { number: head.number, hash: head.hash }, observedAt: this.#clock() };
+    if (this.#get("SELECT 1 FROM recoveries WHERE status='pending'")) this.#suspect = true;
     await this.#completeRecoveries(cur.number === head.number);
+    await this.#assertCanonical(head);
     return { head: { number: head.number, hash: head.hash }, cursor: cur, pages, logs: logsIndexed, caughtUp: cur.number === head.number, reorgs, delivery, canonicalReady: this.canonicalStatus().ready };
   }
 
@@ -482,6 +503,7 @@ export class ChainIndexer {
   // ---------------------------------------------------------------- reorg
   /** Rollback and its durable recovery journal commit together. No sink can erase historical proof. */
   async #rollback(mismatchBlock, storedHash, canonicalHash) {
+    this.#suspect = true;
     const initial = this.#cursor();
     const stored = this.#all('SELECT number, hash FROM blocks WHERE number < ? ORDER BY number DESC LIMIT ?', mismatchBlock, MAX_REORG_WALK);
     let fork = null;
@@ -665,6 +687,7 @@ export class ChainIndexer {
     this.#requireStarted();
     return this.#exclusive(async () => {
       this.#requireReconciled();
+      if (this.canonicalStatus().ready !== true) fail('CANONICAL_NOT_READY');
       const head = await this.#agreedHead();
       const entry = await this.#resolveEntry(addrOf(wallet), decOf(entryId, 'entryId'), head);
       if (!entry) return { status: 'unknown' };
@@ -702,6 +725,7 @@ export class ChainIndexer {
       if (block.hash !== seedBlockHash) fail('CANONICAL_MISMATCH', 'seed block changed during read');
       await this.#assertCanonical(head);
       await this.#assertCanonical(cursor);
+      if (this.canonicalStatus().ready !== true) fail('CANONICAL_NOT_READY');
       transaction(this.#db, () => {
         const prior = this.#get('SELECT block_hash FROM seed_releases WHERE entry_key=?', entry.entryKey);
         if (prior && prior.block_hash !== block.hash) fail('REORGED');
@@ -811,7 +835,7 @@ export function createRuntimeEntryResolver({ indexer, admission }) {
         throw new IndexerError('INVARIANT_VIOLATION', 'custody secret does not open the finalized commitment');
       }
       await indexer.confirmSeedRelease(seed);
-      return { ...e, seedSecret };
+      return { ...e, seedSecret, seedBlockHash: seed.seedBlockHash };
     },
   };
 }
