@@ -1,66 +1,86 @@
-# Paid-run runtime (`backend/runtime`)
+# Paid runtime v2
 
-Server-authoritative 60 Hz runtime for paid PEPE RUN entries. It runs the real `game/engine.mjs`
-(`peperun-physics/1`), persists through `backend/store` `SessionStore` (schema v2) and derives seeds with
-`backend/protocol` (`PEPE_RUN_SEED_DERIVE_V1`). No third-party dependencies; Node ≥ 22.13 (`node:sqlite`).
+This continues the imported runtime over the landed physics/protocol v2, `SessionStore` schema 3 and `AdmissionService`. It is a trusted server component, not a public HTTP server or a deployment. Node with `node:sqlite` is required; there are no added packages. Run from the repository root:
 
-Check: `node backend/runtime/check.mjs` (offline; temp DBs under `test/scratch/`).
-
-## Interface (`index.mjs`)
-
-```js
-import { PaidRuntime, RuntimeError, DEFAULT_LIMITS, CLIENT_ACTIONS } from './backend/runtime/index.mjs';
-const rt = new PaidRuntime({ store /* SessionStore */, runtimeDbPath /* private seed-custody SQLite */, purchaseContract /* deployed ledger */,
-  admission, chain, verifierAuth, clock = Date.now, limits = {} });
+```sh
+node backend/runtime/check.mjs
 ```
 
-Adapters (provided by other targets; tests use fixtures in `test/fixtures.mjs`):
+The check creates disposable SQLite files under `test/scratch/`. All addresses, approvals, custody secrets and witness services in `test/` are synthetic fixtures. They are not production integrations. The required result describes the latest local outcome; `AUDIT.md` describes remaining trust boundaries.
 
-| adapter | method | contract |
-|---|---|---|
-| `admission` | `authenticate(credential) → {wallet}` | wallet session (SIWE, docs/protocol.md §3); throws on failure |
-| `admission` | `resolveEntry({wallet, entryId}) → {entryKey, entryId, epoch, ledger, wallet, nonce, entryBlock, seedCommitment, seedSecret}` | finalized indexed purchase + private secret from seed custody |
-| `chain` | `finalizedBlock(n: bigint) → null \| {number, hash, finalized:true}` | trusted finalized-chain RPC; `null` until final |
-| `verifierAuth` | `authenticate(credential) → {verifierId}` | independent replay verifier identity |
+Prices, contracts, physics, Sunday calendar, permanent skin IDs and payout selection are outside this component and are unchanged. The shared protocol retains 1/5/10 IMD and 50% jackpot / 25% sink / 25% developer. Sending tokens to `0x000000000000000000000000000000000000dEaD` removes circulation; **totalSupply remains unchanged**. The developer remains `0x83027AD9d0D5374335086c539dADD1db983441B0`. This component issues no payouts, skins, NFTs or tokens.
 
-Service operations (map onto protocol `sessionOpen`/`inputBatch`/…; errors are `RuntimeError.code`):
+## Provisioning and fail-closed boundaries
 
-| op | signature | result |
-|---|---|---|
-| start | `await rt.start({credential, entryId, requestId})` | `{sessionId, token, generation, royal, epoch, tickRate, cutoffAtMs, limits, snapshot}`. Idempotent for the same `requestId`; any other request for the entry → `ENTRY_USED`. `SEED_NOT_READY`, `SEED_RESELECTION`, `ENTRY_CLOSED`, `NOT_ELIGIBLE`, `UNAUTHENTICATED`. |
-| input | `await rt.input(sessionId, token, events \| jsonString)` with `events=[{seq, action, clientTick}]`, `action ∈ jump_start, jump_end, duck_start, duck_end` | resolves after commit to `[{seq, tick, duplicate?}]`. Errors: `INPUT_LATE`, `INPUT_TOO_EARLY`, `INPUT_ORDER`, `INPUT_CONFLICT`, `INPUT_STATE`, `RATE_LIMITED`, `PAYLOAD_TOO_LARGE`, `STALE_GENERATION`, `SESSION_NOT_LIVE`. |
-| snapshot | `rt.snapshot(sessionId, token)` | redacted render state (`assertRedacted`); only on-screen obstacles, no seed/secret/mix/RNG/spawn cursor/gaps. Counts as a heartbeat. |
-| disconnect | `rt.disconnect(sessionId, token)` | `{status:'disconnected', graceDeadlineMs}` or, on the second disconnect, `{status:'expired', result}` |
-| reconnect | `await rt.reconnect({sessionId, credential})` | same as start with new `token`/`generation`, or `{status:'expired', result}` after the deadline |
-| finish | `rt.finish(sessionId, token)` | forfeit now with the earned distance (`reason:'forfeit'`) |
-| result | `rt.result(sessionId)` | `{state, reason, distanceMm, distanceM, royalUsed, replayDigest}` |
-| verifier | `await rt.revealForVerifier(sessionId, verifierCredential)` | seed preimage/derivation + `exportEvidence`, only to the verifier and only once terminal |
-| loop | `rt.tickAll()` / `const stop = rt.run()` | one scheduler iteration / 60 Hz timer |
-| restart | `rt.recover()` | rebuild every non-terminal run, fence pre-crash connections, open the store grace window |
+Create one `createRuntimeClock({initialUnixMs, wallClock, monotonicClock})` per worker. Bootstrap `initialUnixMs` from validated independent infrastructure time. `wallClock` defaults to `Date.now`, solely for drift detection; `monotonicClock` defaults to `performance.now`. Both clocks must use milliseconds. Use `timeSource.openStore(path, options)` to construct the actual `SessionStore` with its existing `purchaseContract`, `authorize`, `leaseMs` and `graceMs` options. The factory pins the store's clock to the same monotonic UNIX clock as the runtime. Passing a store created outside this factory fails paid admission with `TIME_SOURCE_REQUIRED`. This avoids a forward wall step expiring leases even though the simulation itself uses monotonic time. Share this store instance with the in-process indexer and signer aggregation adapters; do not open a concurrent writer with a raw wall clock.
 
-## Rules enforced
+Construct `PaidRuntime` with:
 
-* **Entry/seed:** wallet authenticated by the admission adapter; seed from the finalized hash of `entryBlock+2` only; full derivation evidence (incl. secret) persisted in the runtime DB *before* the store claim; one seed row and one run row per `entryId` (unique keys across processes) — no reroll, no reuse.
-  The store claim's initial checkpoint binds `keccak256(canonicalJSON(seedEvidence))`, never the seed.
-* **Ticks:** wall-clock driven (`anchorTick + elapsed·60`), at most 12 catch-up ticks per loop; the client cannot pause or slow the simulation. An event at server tick *t* changes the held mask for engine tick *t* (`eventsToMasks` semantics). Assigned tick = `max(clientTick, nextTick, lastInputTick)`; `clientTick` must lie in `[nextTick−12, nextTick+6]`. Sequence numbers are contiguous; exact duplicates return the original assignment (lost ACK); a rewound seq with different content is `INPUT_CONFLICT`. A release on its press tick moves one tick later (variable jump height preserved, no zero-length holds).
-* **Limits:** ≤16 events and ≤2048 bytes per message, ≤20 events per second, 2 h max run, 3 s without any client message ⇒ server-side disconnect.
-* **Persistence before ACK:** inputs are flushed with one `appendInputs` per session per loop *before* the tick that uses them; the simulation never steps past an unpersisted input. Checkpoints (engine state, held mask, applied seq, anomaly counters) every 30 ticks, at most 8 per loop (oldest first).
-* **Crash:** `recover()` restores the last checkpoint plus every persisted-but-unapplied input; seed is re-verified against the stored evidence; Royal life comes from the checkpointed engine state. Unacknowledged inputs are lost (never ACKed). The store's lease/generation fences other writers.
-* **Disconnect:** simulation pauses only inside the store's single bounded grace window (default 15 s); a second disconnect or a missed deadline expires the run with the last acknowledged checkpoint distance.
-* **Weekly cutoff:** live runs finish with `reason:'weekly_cutoff'` at `finalCheckpoint` (Sunday 19:55 UTC), with exactly the ticks simulated before it; new starts after it fail `ENTRY_CLOSED`.
-* **Anomalies:** objective counters (rate, oversize, malformed, impossible, late, early, lateAssigned, rewound, duplicates, stale connection, min interval, periodic streak) are persisted in checkpoints and finish evidence. They never change the score; more than 8 impossible inputs end the run (`input_violation`) with its earned distance.
+| Argument | Required real binding |
+| --- | --- |
+| `store`, `timeSource` | The same store/time factory described above. Store `authorize` must authenticate the exact purchase, seed ancestry, witness receipts, recovery, scores and attestations; see `backend/store/README.md`. |
+| `runtimeDbPath` | A distinct durable SQLite file, WAL supported. Contains metadata, token hashes and operation/transport journals, **no seed, secret, RNG or serialized engine**. |
+| `purchaseContract` | Actual configured mainnet ledger, validated by the indexer and store. No default deployment address. |
+| `admission` | `authenticate(credential)` and `resolveEntry({wallet,entryId})`. Prefer `createRuntimeAdmission` below. |
+| `chain` | `finalizedBlock(bigint)` returns `null` or `{number,hash,finalized:true}` from corroborated canonical finalized ancestry. A single uncorroborated RPC reply is insufficient. |
+| `verifierAuth` | `authenticate(credential)` returns `{verifierId}` only for an independent authenticated replay verifier. |
+| `witness` | Authenticated independent durable service implementing `health() -> true`, `append(request)` and `seal(request)` exactly as `backend/protocol/witness.mjs`. No in-process hash-returning replacement. |
+| `recoveryAuthority` | `authorize({session,run}) -> {elapsedMs,nowMs}` from the independent infrastructure supervisor. It must verify worker failure, authorize this generation and supply elapsed run time from its independent durable clock/history, not subtraction of this worker's wall timestamps. It must throw on uncertainty. |
+| `storageProtection` | `assertProtected() -> true` only after independently checking actual encrypted storage for **both** databases, WAL/journals, backups, swap and crash dumps, with keys outside that storage and restricted service access. No permissive default. |
 
-## Capacity (measured by check.mjs on the build machine; SQLite WAL + `synchronous=FULL`)
+**Store schema 3 serializes the full seed and engine in its logical SQLite rows.** This target cannot change that schema. At-rest protection therefore requires real encrypted storage, not a claim that SQLite rows are encrypted by this module. Paid `start` and `recover` refuse to run without the protection adapter. The runtime metadata DB does not duplicate seed custody. Admission's original preimage remains in its landed AES-GCM custody; replay recovery obtains the original evidence from the protected store. Tests explicitly assert a synthetic protection boundary and use plaintext disposable fixture stores. Protect historical databases/WALs/backups before deployment. The presence of the legacy runtime `seeds` table causes `LEGACY_RUNTIME_QUARANTINE_REQUIRED`; reconcile experimental legacy evidence separately, using a new runtime database. No automatic promotion of legacy scores or erasure of evidence occurs.
 
-Service throughput is server simulation + persistence and is unrelated to browser FPS (measured client-side, `web/js/perf.mjs`).
-Typical run: 10 sessions p99 loop ≈ 15 ms; 50 sessions p99 ≈ 65 ms; 200 sessions p99 ≈ 250 ms, p50 ≈ 10 ms
-(≈ 7–8 k session-ticks/s of pure-loop throughput). Real-time 60 Hz timer, 50 sessions for 2 s: max backlog 1–6 ticks.
-The spikes are fsyncs: every session that sent input in the loop costs one durable transaction. Recommended
-capacity of one process with this design: **≤ 50 concurrent paid runs**; beyond that move the store onto a
-dedicated worker thread/process (the API is already ACK-after-commit) or add a cross-session group-commit API to the store.
+The constructor supports `witnessTimeoutMs` (default 2,000, at most 10,000), `tokenTtlMs` (default 300,000, at most 3,600,000), `disconnectGraceMs` (default 15,000, at most 120,000) and `maxSessions` (default/hard maximum 50; deploy lower until measured). Use the same grace setting as the store. `limits` can tighten protocol bounds, configure heartbeat time up to 60 seconds and checkpoint batching up to 1,024; the two-hour maximum run envelope cannot be changed. Ordinary heartbeat default is 3 seconds. Public limits retain the protocol response shape. Sixteen outstanding operations per session bound queued requests. Ingress must additionally bound connections, total concurrency, IP traffic and raw request bodies.
 
-## Not release-ready yet
+## Admission bridge
 
-Real admission/SIWE adapter, seed custody encryption, trusted finalized RPC (multi-provider), verifier adapter and
-its signature flow, network transport (WebSocket) with per-IP limits, policy on whether `expired` runs are
-leaderboard-eligible (the store's `isEligible` only admits `finished`), production durable volume/backups, load tests on target hardware.
+`createRuntimeAdmission({admission,finalizedEntries,chain,readiness})` adapts the landed `AdmissionService`:
+
+- `authenticate(credential)` calls `admission.authenticateSession(credential)` with the real `{token,wallet,origin,chainId}` credential. It requires game action 1 / SKU 0 / chain 1 and `readiness.assertAllowed(session) === true`. Readiness must verify current security, infrastructure, legal eligibility and rights approvals, including revocations. Derive origin and client identity from trusted ingress.
+- `finalizedEntries.resolve({wallet,entryId})` is the authenticated indexer's normalized private lookup. It must return `{chainId:1,finalized:true,canonical:true,entryKey,entryId,epoch,ledger,wallet,nonce,entryBlock,seedCommitment,rulesHash,royal,admissionDigest}` backed by the canonical finalized purchase, authoritative weekly Royal evidence and the exact recorded issued admission use. Decimal IDs must be canonical. No browser-supplied purchase facts are trusted.
+- The bridge checks finalized `entryBlock+2` before calling `admission.openUsedGameSeed({digest:admissionDigest})`, and compares the returned admission wallet, nonce, epoch, commitment, rules, action and SKU against the indexed entry. The runtime independently checks the future block again and the store checks the indexed purchase/seed claim. A changed seed derivation fails `SEED_RESELECTION`.
+
+The API/indexer composition must supply these adapters; there is no default chain endpoint, signer key, eligibility decision or credential. Start the runtime scheduler before serving paid sessions. Probe the witness and check readiness before exposing paid actions. Free practice does not call this component.
+
+## Service operations
+
+Operations that write state are asynchronous. Always `await` them; this differs from runtime v1's synchronous loop/finish calls.
+
+| Operation | Interface |
+| --- | --- |
+| Start | `await rt.start({credential,entryId,requestId})` -> `{sessionId,token,generation,royal,epoch,tickRate,cutoffAtMs,limits,snapshot}`. A different start request for the entry fails `ENTRY_USED`. A retry in the same worker rotates the bearer; a different/restarted worker must recover. |
+| Input | `await rt.input(sessionId,token,eventsOrRawJson)` -> ordered `[{seq,tick,duplicate?}]`. Exact schema `{seq,action,clientTick}`; four protocol button edges only. Browser ACK is strictly after stage, independent durable ACK, and local receipt commit. |
+| View | `rt.snapshot(sessionId,token)` -> explicit redacted on-screen render view; also a heartbeat. No engine/RNG/seed/course cursor; no obstacle wholly behind the player or beyond the visible right edge. |
+| Refresh | `await rt.refresh({sessionId,credential})` -> new wallet-authenticated bearer for the same generation. Old bearer becomes invalid. Does not consume a reconnect or reset time. |
+| Transport loss | `await rt.disconnect(sessionId,token)` -> `{status:'disconnected',graceDeadlineMs}`. Simulation and checkpoints **continue**, using the last witnessed held mask. |
+| Player reconnect | `await rt.reconnect({sessionId,credential})` -> same opening response with a new generation/token. One allowance. No reset to start, new seed, clock anchor or Royal life. |
+| Forfeit | `await rt.finish(sessionId,token)` -> `rt.result(sessionId)` after immutable terminal sealing. |
+| Public result | `rt.result(sessionId)` -> nonsecret state/reason/distance/replay digest from durable storage. A finished result may still be unsealed; it is not a score attestation. |
+| Evidence | `await rt.revealForVerifier(sessionId,verifierCredential)` -> `{verifierId,seedEvidence,seedEvidenceHash,evidence,runtimeEvents}` only when terminal. Finished runs additionally require the durable independent terminal receipt. |
+| Terminal index | `await rt.terminalIndex(verifierCredential,{state,after:{at,id},limit})` -> the store's ordered terminal page, including seal and canonical-purchase status. No live secrets. |
+| Scheduler | `await rt.tickAll()`; `const stop = rt.run(intervalMs)` starts the guarded timer. `await rt.close()` stops scheduling, drains outstanding operations and closes the metadata DB; the composition root closes the store separately. |
+| Recovery | `await rt.recover()`; see below. It returns private progress diagnostics, not a client opening response. |
+
+Return authentication and input errors as sanitized transport errors. Never expose `inspect`, store exports, custody, SQLite files, internal adapter errors or signer interfaces publicly. Put bearer credentials in HTTPS authorization headers, exclude them from access/error logs and use `Cache-Control: no-store`. Runtime stores SHA-256 of a 256-bit random bearer bound to wallet, session and generation, with exclusive expiry. It retains no plaintext bearer in its session map or database.
+
+## Inputs, timing and recovery
+
+Only contiguous sequences and valid per-button edges are admitted, atomically per message. Limits are 16 events / 2,048 bytes / 20 events per second. Reject out-of-order and decreasing client ticks; the protocol's at-most-12-tick network lateness window remains explicit, and accepted ticks are always `max(1,clientTick,nextTick,lastAssignedTick)`. Releasing at its press tick moves the release one tick later. Assigned ticks never move backward. A duplicate committed sequence/action returns the original assignment; its advisory client tick cannot alter the transcript. A conflicting action fails. While a worker is behind its authoritative target it rejects new inputs, client snapshots and token issuance with `RUNTIME_BEHIND`, rather than admitting backdated controls or displaying a rewound recovery clock.
+
+Each input batch is staged durably with its tick-assigned hash chain. `witnessBeforeClientAck` checks the independently durable receipt and commits it locally before any browser ACK. A timeout cannot leave a late callback writing outside the per-session lock. Exact retries reconcile staged and ambiguously committed requests. Witness outage halts paid admission; `probeWitness()` tests authenticated durable availability after repair. A conflicting root additionally latches admission until the exact conflicting batch is reconciled. Never clear a remote fork by deleting its records. A staged batch whose receipt is unresolved blocks simulation past it; the monotonic target continues advancing, so subsequent input cannot exploit the stall as a pause.
+
+The timer bounds catch-up to 12 ticks per session per loop and spreads ordinary checkpoints across at most eight sessions per loop, oldest checkpoint first. Checkpoints use the engine's **next tick**, not v1's tick-minus-one convention. Terminal writes force the final exact checkpoint. Timer, per-session and sweep errors are caught and counted; generation/lease/reorg errors evict the fenced local writer. Export `metrics` to monitoring and alert on faults, unsealed terminals, witness status, clock health and backlog. `admissionReady` reports witness/clock health; it does not replace the external protection/readiness checks.
+
+Transport loss is durably recorded independently of infrastructure failure. During the first player grace window the store remains active and the runtime keeps simulating/checkpointing. Reconnect checkpoints the elapsed run then uses the store's disconnect/reconnect pair to consume exactly one allowance and fence the old generation. A durable reconnect intent recovers either side of a crash between those calls. A second disconnect expires immediately. A missed player grace deadline moves the store to its non-attestable disconnect/expiry path and evicts the engine; it can never become a finished qualifying run. For a first missed grace deadline, the store's own disconnected record expires one additional store grace interval later; its state remains non-attestable throughout that cleanup interval.
+
+Infrastructure recovery is a separate supervisor path. Do not use player reconnect to repair worker failure. Fence the failed worker first, obtain independent elapsed/time authorization, and call `recover` during the store's `[leaseUntil,leaseUntil+grace)` recovery window. `LEASE_ACTIVE` requires the supervisor to arrange a later attempt; the runtime does not sleep or consume the player's reconnect. After the window, expire the run; do not extend it or silently qualify it. Recovery restores the exact engine checkpoint, including consumed Royal life, loads all witnessed inputs, retries staged requests and uses the independent elapsed target to catch up. Pre-crash bearers are invalid. Fresh wallet authentication can refresh only after catch-up. Keep the original worker down; split-brain writes are generation-fenced. If the worker failed after a player reconnect, the player's consumed allowance remains consumed.
+
+Wall steps do not alter simulation ticks or store leases. Drift greater than one second latches paid admission/input and timing qualification off. A backward monotonic clock faults. Reconcile infrastructure time and restart under supervision; no automatic wall-clock rebase occurs. The supervisor's evidence must not claim elapsed time below durable runtime/engine progress or move UNIX time backward.
+
+Sunday `finalCheckpoint` is the run cutoff; the simulation target is clamped there even during backlog recovery. Catch up the full earned replay before finishing; never truncate at the first 12-tick batch. Evidence records actual completion time, cutoff, clock health and remaining time until the on-chain score receipt deadline. This implementation **conservatively disputes completion after the cutoff, even by a millisecond**; `timingQualified:false` is never silently promoted. Expired runs remain outside finished attestations. Terminal prepare immediately evicts the engine/input log from the session map; unsealed retries retain only a manifest and timing metadata in a separate bounded job map. `pendingSealCount` reports those jobs. Terminal sealing records measured duration/ACK time and remaining relay slack separately; a late seal or unhealthy clock adds another durable dispute. Independent verifiers must check the witness's own authenticated timing and chain eligibility, completion/disputes, terminal seal, replay equality and actual on-chain receipt deadline. A terminal seal alone is not permission to sign or settle.
+
+## Measurements and remaining work
+
+The check prints actual measured timings each run. A local reference run after batching measured 10 sessions: loop p50 3.350 ms / p99 43.657 ms, maximum input ACK 12.666 ms; 50 sessions: p50 7.454 ms / p99 49.180 ms, maximum input ACK 13.606 ms. The two-second live 50-session scheduler produced 120 ticks per session in 2,053.70 ms, 95 loops, maximum loop 45.394 ms, recorded backlog 0. These are local test results, not a production capacity or latency guarantee: synthetic clocks in the stepped benchmark, local independent SQLite fixture witness, no TLS/WAN/KMS contention, no browsers. Tail fsync stalls exceed 16.67 ms. Start with a lower admission cap and benchmark the real protected volumes and independent witness transport. No browser FPS, Ethereum transaction or deployment claim is made here.
+
+Missing deployment inputs: actual ledger deployment and finalized indexer binding; authenticated witness endpoint/identity and its durable timing/retention policy; independently secured recovery supervisor and trusted initial/recovery time; verified encrypted durable volumes/backups and their key operators; admission custody service/key versions; verifier credentials and independent score operators; ingress/origin policy and operational alerts; current rights, security, infrastructure and legal eligibility approvals. Other batch targets own these services, public API, browser integration and deployment. Without them, keep paid operations unavailable. Bots with valid live controls and selective runtime/witness/verifier withholding remain unresolved economic/operational risks; see `AUDIT.md`.
