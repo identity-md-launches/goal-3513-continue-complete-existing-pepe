@@ -1,13 +1,15 @@
 import { createReadStream } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { posix } from './common.mjs';
+import { createHash } from 'node:crypto';
+import { publicOutputs, regularFile } from './site-graph.mjs';
 
 const types = {
   '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8', '.txt': 'text/plain; charset=utf-8',
+  '.json': 'application/json; charset=utf-8', '.webmanifest': 'application/manifest+json', '.txt': 'text/plain; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
   '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.avif': 'image/avif',
   '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.wav': 'audio/wav', '.mp3': 'audio/mpeg',
@@ -25,6 +27,20 @@ function forbidden(path) {
 
 export async function createStaticHandler(directory) {
   const root = await realpath(directory);
+  const manifest = (await readFile(join(root, 'SHA256SUMS'), 'utf8')).trimEnd().split('\n');
+  if (manifest.length !== publicOutputs.length) throw new Error('Rebuild the public site');
+  for (const [index, file] of publicOutputs.entries()) {
+    const hash = createHash('sha256').update(await regularFile(root, file)).digest('hex');
+    if (manifest[index] !== `${hash}  ${file}`) throw new Error(`Invalid built resource: ${file}`);
+  }
+  const pages = ['/index.html', '/web/index.html'];
+  const policies = new Map(await Promise.all(pages.map(async path => {
+    const html = await readFile(join(root, '.' + path), 'utf8');
+    const policy = /http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(html)?.[1];
+    if (!policy) throw new Error('Missing site CSP');
+    return [path, policy + "; frame-ancestors 'none'"];
+  })));
+  const allowed = new Set(publicOutputs.map(path => '/' + path));
   async function localFile(path) {
     const actual = await realpath(path);
     const rel = relative(root, actual);
@@ -41,22 +57,24 @@ export async function createStaticHandler(directory) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-cache');
     if (req.method !== 'GET' && req.method !== 'HEAD') return reply(405, 'Method not allowed', { Allow: 'GET, HEAD' });
-    const [rawPath, ...queryParts] = req.url.split('?');
-    const query = queryParts.length ? '?' + queryParts.join('?') : '';
+    const [rawPath] = req.url.split('?');
     let pathname;
     try { pathname = decodeURIComponent(rawPath); } catch { return reply(400, 'Malformed URL'); }
     if (!pathname.startsWith('/') || pathname.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(pathname)) {
       return reply(400, 'Invalid path');
     }
     if (forbidden(pathname.slice(1))) return reply(403, 'Forbidden');
-    if (pathname === '/') return reply(302, 'Open /web/', { Location: '/web/' + query });
+    if (pathname === '/web') return reply(308, 'Directory redirect', { Location: '/web/' });
+    if (pathname.endsWith('/')) pathname += 'index.html';
+    if (!allowed.has(pathname)) return reply(404, 'Not found');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    if (policies.has(pathname)) res.setHeader('Content-Security-Policy', policies.get(pathname));
     try {
-      let file = await localFile(resolve(root, '.' + pathname));
-      if (file.info.isDirectory()) {
-        if (!pathname.endsWith('/')) return reply(308, 'Directory redirect', { Location: rawPath + '/' + query });
-        file = await localFile(join(file.path, 'index.html'));
-      }
-      if (!file.info.isFile()) return reply(404, 'Not found');
+      const file = await localFile(resolve(root, '.' + pathname));
+      if (!file.info.isFile() || file.path !== join(root, pathname)) return reply(404, 'Not found');
       const size = file.info.size;
       let start = 0, end = size - 1, status = 200;
       if (req.headers.range && req.method === 'GET') {

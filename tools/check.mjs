@@ -13,6 +13,8 @@ function commandFor(file) {
 }
 
 cli(async () => {
+  if (process.env.PEPERUN_AGGREGATE_CHECK_ACTIVE === '1') throw new Error('Recursive aggregate check invocation');
+  process.env.PEPERUN_AGGREGATE_CHECK_ACTIVE = '1';
   let failures = 0;
   async function step(name, command, args) {
     console.log(`\nRunning ${name}`);
