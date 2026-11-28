@@ -1,0 +1,72 @@
+{
+  "reusedFrom": {
+    "job": "8d432742-6d5b-4b4b-a977-e3b66fe324a3",
+    "repository": "https://github.com/identity-md-launches/launch-3506-deliver-one-production-parallax-world",
+    "commit": "a3f782e55ce88e390dbecf70fda55f819b0e6121",
+    "atlasPath": "artifacts/backgrounds.png",
+    "atlasSha256": "84d044cf05e95e67aa3d8aaa4734e77a049350f2e382a245bd4ebd16854ac18d",
+    "atlasBytes": 10202,
+    "verified": "fetched at that commit; its build-atlas.py rebuilt artifacts/backgrounds.png and backgrounds.source.svg byte-for-byte (Python 3.12.3); decoded pixels match this atlas for x<960",
+    "otherHashes": {
+      "artifacts/build-atlas.py": "e7a0322b75eb811452a7a9dbe82ff5cd9154458c2c62cda515755bfb6c84a79c",
+      "artifacts/backgrounds.json": "94446652f27e7c52843932e202c43867a0a12cc56614e6a0883ad4fc9dfe8843",
+      "artifacts/backgrounds.source.svg": "6885a513336bfed961d42aae61e41c29d9527f7ca2760c7158c85024735058a7",
+      "artifacts/check-atlas.py": "c69c5bf9da841a9a63de5e6200fe741ee6785101894fea3a7a0d86ea88dc6d40"
+    }
+  },
+  "originalPaths": {
+    "media/backgrounds/backgrounds.png": "kept (runtime path used by web/js/render.mjs)",
+    "media/backgrounds/backgrounds.json": "kept, trunk keys preserved",
+    "a3f782e artifacts/backgrounds.png|json|source.svg|build-atlas.py": "now media/backgrounds/<same name>",
+    "a3f782e artifacts/check-atlas.py + checks.json": "replaced by media/backgrounds/check.mjs (node, no stored results)"
+  },
+  "removed": {
+    "media/backgrounds/atlas_source.py": "trunk reference generator (sha256 7ec07df2c1f77b5ab8efce36d6dfde3a374f15485e196a92b6c8916d0b8dc264), superseded by build-atlas.py; a3f782e documents it as reference only",
+    "media/backgrounds/check_atlas.py": "trunk check for the superseded 960x384 reference atlas (sha256 3ec0b350c08784bcae5e716e29d184a397c155698e719e69595b2f876dfe9225), replaced by check.mjs"
+  },
+  "omitted": [
+    "a3f782e artifacts/concept.png (generated art-direction study, 2 MB)",
+    "artifacts/preview.png and readability-preview.png (duplicate renders; regenerate with --previews)",
+    "artifacts/reference/* (copies of the trunk pack)",
+    "artifacts/checks.json (stored results; check.mjs recomputes)"
+  ],
+  "newWork": "ground strips (Lily Marsh moss bank, Neon Rooftops panel roof, Ruined Observatory flagstones) and two ground transition strips, drawn as integer-pixel geometry in build-atlas.py for target backgrounds of batch complete-e2; no external images, fonts, textures or packages",
+  "externalInputs": "none at build time; Python 3 standard library only",
+  "licence": {
+    "status": "unresolved",
+    "evidence": "No LICENSE or licence statement exists in launch-3506 at a3f782e or in this repository trunk 6b08ee0 (only backend/protocol/vendor/noble-hashes-1.8.0/LICENSE, unrelated). a3f782e result.json states: reference licensing and PEPE name/character rights unverified; no clearance claimed.",
+    "needed": "Written licence or assignment from the requester/rights holder for the a3f782e artwork and these strips, and clearance of the PEPE name/character before paid or public commercial use."
+  },
+  "files": [
+    {
+      "path": "backgrounds.png",
+      "bytes": 13381,
+      "sha256": "590da2a9662ef9711aebe711dded7d7a7a4ac80380579e4daf6113712e44f783",
+      "change": "changed: reused 960x384 region pixel-identical (decoded RGBA sha256 7536802b01499809b0da50a1729492183d92c31fb511541a8647509f631bab21); added column x>=960 with 3 ground strips and 2 transition strips"
+    },
+    {
+      "path": "backgrounds.json",
+      "bytes": 6820,
+      "sha256": "1373a183e7bd7975b4384c2f4c4c41caf77917920d716f79e5ef78a07b4db38e",
+      "change": "changed: merges trunk keys (image, horizonY, layerOrder, scrollRatios, worlds[].cells/startDistanceMeters) with a3f782e keys (atlas, groundY, layers, suggestedStartMeters); adds ground, transitions, worldSelection, groundStrip, tiling"
+    },
+    {
+      "path": "backgrounds.source.svg",
+      "bytes": 195110,
+      "sha256": "8ebf673e8f65050f4a7c31a375e00854bbda0d469eb2aca3d53bd4d7eabce7a4",
+      "change": "changed: same exact-raster SVG approach as a3f782e, regrouped as one path per colour (195 KB vs 423 KB) and extended with 5 strip groups"
+    },
+    {
+      "path": "build-atlas.py",
+      "bytes": 23275,
+      "sha256": "4cdd870c8c27bf878f177b69f898490a89cd3d187f481e428d9ebba77be9ab4a",
+      "change": "changed: a3f782e artifacts/build-atlas.py, sky/mid/near/ground/palette functions unchanged; added strips, transitions, 1280 layout, metadata, output dir and optional previews"
+    },
+    {
+      "path": "worlds.mjs",
+      "bytes": 1439,
+      "sha256": "dac9a1299dffa97b60e2a5ff7d4b353bfa9fe9121083bb0b27832a71472a2beb",
+      "change": "new: threshold selection and layer offset helpers"
+    }
+  ]
+}
