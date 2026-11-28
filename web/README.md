@@ -108,3 +108,35 @@ The headline, HUD, playfield, Play practice and the pads should all fit on the f
 **Fair pause:** switching tabs or apps (`visibilitychange`, `pagehide`) or blurring the window freezes the run. No ticks run while it is frozen, and held inputs are dropped. Resuming starts a 3‑second countdown before ticking again. Hidden time is never fast-forwarded.
 
 **Accessibility:** a polite live region announces ready/paused/countdown/game-over text. The pads expose `aria-pressed`. Focus moves to the main button when an overlay opens. Focus rings are gold. Reduced motion is respected.
+
+## Paid session bridge (browser-session)
+
+`web/js/main.mjs` exports `boot(env)` (auto-runs in a browser) and hands every input source to
+`createPlayController` (`web/js/app/ui.mjs`), which gives the stage exactly one owner:
+
+- **practice** — `PracticeSession` simulates locally and records local, unverified runs only;
+- **paid** — the server runtime is authoritative. Keyboard keys, the jump/duck pads and playfield taps produce
+  `jump_start/jump_end/duck_start/duck_end` edges for `createPaidRunClient` only, and only from trusted
+  (user-agent) events. `clientTick` is the last received server tick; the server assigns real ticks. Practice is not
+  ticked, started, resumed or recorded while a paid run owns the stage, and nothing falls back to practice silently:
+  returning to practice is an explicit click once the paid run is terminal, failed or invalidated.
+
+Rendering: each server snapshot is validated (`validRuntimeSnapshot`: session, current generation, non-decreasing
+tick, finite geometry, ≤64 obstacles) and whitelisted before `RuntimeViewFeed.push`; the renderer, HUD and
+`audio.updateWorld` read only that. The paid HUD shows `—` until a snapshot arrives and never extrapolates.
+
+Recovery: a lost ACK retries the same seq/action/clientTick (single-flight flush in `runtime.mjs`); repeated timeouts
+or a closed socket trigger one `reconnect` on a new authenticated socket, after which only the new generation's
+snapshots are accepted. A refused reconnect, server death or terminal status ends the run and polls `result`;
+`finished` is shown as "not yet independently verified, accepted on chain or paid out". Hiding the tab is not a
+pause: held edges are released and hidden presses dropped. At the server `cutoffAtMs` inputs stop.
+Same-wallet SIWE renewal (`Renew sign-in`) re-sends `auth` on the same socket; a different wallet, account/chain
+change or provider disconnect invalidates the run on this page, closes the transport, forgets the SIWE session and
+clears inventory, Royal, equipment and pending purchase claims. Async replies carry a wallet epoch, so late
+readiness/inventory/purchase/start replies cannot restore a previous account.
+
+Check: `node web/tests/session/check.mjs` boots the real page controller with the real engine, wallet session,
+mountApp and paid client against a contract double whose frames are validated by `services/api/schema.mjs` and
+`backend/protocol/schemas.mjs`. Not covered: real browsers/devices, the real API/runtime/witness processes, real
+SIWE signatures and Ethereum transactions. Snapshot polling follows the API README (1 s default), so paid
+visual smoothness depends on a faster server-push or poll policy that the API does not yet define.

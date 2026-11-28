@@ -97,7 +97,12 @@
         <button id="buy-entry" class="cta" type="button" data-paid disabled aria-disabled="true">Play for jackpot · 1 IMD</button>
         <button id="buy-royal" class="cta ghost" type="button" data-paid disabled aria-disabled="true">Royal pass · 10 IMD</button>
       </div>
-      <p id="paid-run" class="note"></p>
+      <p id="paid-run" class="note" role="status" aria-live="polite"></p>
+      <p id="paid-claims" class="note"></p>
+      <div class="row">
+        <button id="paid-renew" class="chip" type="button" hidden>Renew sign-in (same wallet)</button>
+        <button id="paid-exit" class="chip" type="button" hidden>Back to free practice</button>
+      </div>
       <p id="disc-split" class="note"></p>
       <p id="disc-royal" class="note"></p>
       <p id="disc-verify" class="note"></p>
